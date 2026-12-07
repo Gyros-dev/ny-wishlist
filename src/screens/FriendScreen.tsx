@@ -277,7 +277,7 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
     try {
       apply(s, await api.nudgeRecipient(roomId, friendId));
       hapticNotification('success');
-      toast('Попросили — анонимно и без подробностей о сборе', 'success');
+      toast('Готово — утром бот пришлёт совет, как обычную подсказку', 'success');
     } catch (err) {
       if (!handleError(err)) toast(errorMessage(err), 'error');
     } finally {
@@ -1333,7 +1333,7 @@ function PlanB({
               {nudgedRecently ? '✓ Попросили добавить подарки подешевле' : 'Попросить добавить подарки подешевле'}
             </span>
             <span className="block text-[13px] leading-snug text-hint">
-              Бот напишет анонимно и без подробностей о сборе
+              Утром бот пришлёт совет — как обычную подсказку, без слов о сборе и друзьях
             </span>
           </span>
         </button>

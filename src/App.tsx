@@ -283,12 +283,9 @@ function WishlistApp() {
   const sendThanks = async (text: string) => {
     if (!room) return;
     try {
-      const sent = await api.sayThanks(room.id, text);
+      await api.sayThanks(room.id, text);
       setThanksOpen(false);
-      toast(
-        sent ? 'Спасибо отправлено 💌' : 'Пока некому отправить — похоже, подарки дарили не через приложение',
-        sent ? 'success' : 'info',
-      );
+      toast('Спасибо отправлено 💌', 'success');
     } catch (err) {
       toast(errorMessage(err), 'error');
     }

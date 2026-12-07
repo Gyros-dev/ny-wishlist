@@ -43,7 +43,7 @@ function ThanksForm({ onSend }: { onSend: (text: string) => Promise<void> }) {
       <div className="flex flex-col items-center pt-1 text-center">
         <div className="bob text-[52px]">💌</div>
         <p className="mt-2 px-4 text-[14px] leading-snug text-hint">
-          Бот перешлёт сообщение всем, кто скидывался вам на подарок или дарил сам. Кто именно — останется сюрпризом
+          Бот перешлёт сообщение тем, кто дарил вам подарки через приложение. Кто именно — останется сюрпризом
         </p>
       </div>
       <textarea

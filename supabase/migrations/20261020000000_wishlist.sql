@@ -300,7 +300,10 @@ create table if not exists app.pool_organizers (
     references app.pledges (room_id, giver_id, recipient_id) on delete cascade
 );
 
--- «Попросить добавить подарки подешевле» — не чаще раза в неделю на сбор
+-- «Попросить добавить подарки подешевле» — не чаще раза в неделю на сбор.
+-- Бот не пишет сразу: совет уходит при утренней рассылке (delivered_at) тем же
+-- текстом, что и обычная подсказка, которую получают все, — по нему нельзя
+-- понять, что на тебя собирают.
 create table if not exists app.pool_nudges (
   room_id uuid not null,
   recipient_id bigint not null,
@@ -308,6 +311,7 @@ create table if not exists app.pool_nudges (
   primary key (room_id, recipient_id),
   foreign key (room_id, recipient_id) references app.room_members (room_id, user_id) on delete cascade
 );
+alter table app.pool_nudges add column if not exists delivered_at timestamptz;
 
 -- Кто скидывался на прошедший праздник: когда сбор закрывается, взносы
 -- удаляются, а «спасибо» от именинника ещё должно до них дойти
@@ -1328,10 +1332,7 @@ begin
       from app.gifts g
       where g.room_id = v_room.id and g.owner_id = v_me
     ), '[]'::jsonb),
-    -- владельцу — только факт, что кто-то скидывается, без сумм и числа людей
-    'has_supporters', exists (
-      select 1 from app.pledges p where p.room_id = v_room.id and p.recipient_id = v_me
-    ),
+    -- имениннику о сборе не сообщается ничего — даже скидывается ли кто-то
     -- Тайный Санта — только в новогодних компаниях
     'santa', case when v_room.occasion = 'new_year' then app.santa_json(v_room.id, v_me) end,
     'members', coalesce((
@@ -2113,8 +2114,8 @@ begin
 end;
 $$;
 
--- «Попросить добавить подарки подешевле»: имениннику уходит анонимная
--- просьба, без подробностей о сборе
+-- «Попросить добавить подарки подешевле»: имениннику при утренней рассылке
+-- приходит обычный совет — без упоминания друзей и сбора
 create or replace function public.wl_nudge_recipient(p_init_data text, p_room_id uuid, p_friend_id bigint)
 returns jsonb
 language plpgsql
@@ -2138,19 +2139,16 @@ begin
   ) then
     raise exception 'Уже попросили на этой неделе — попробуйте позже';
   end if;
+  -- совет уйдёт при утренней рассылке (app.wishlist_tips) — как обычная подсказка
   insert into app.pool_nudges (room_id, recipient_id) values (p_room_id, p_friend_id)
-  on conflict (room_id, recipient_id) do update set sent_at = now();
-  perform app.notify(p_friend_id, format(
-    '🎁 Друзья в «%s» хотят сделать вам подарок. Добавьте в вишлист пару вариантов подешевле — так им будет проще выбрать',
-    (select r.name from app.rooms r where r.id = p_room_id)
-  ), app.room_link(p_room_id));
+  on conflict (room_id, recipient_id) do update set sent_at = now(), delivered_at = null;
   return app.friend_payload(p_room_id, v_me, p_friend_id);
 end;
 $$;
 
 -- «Спасибо» от именинника всем, кто ему дарил: участникам сбора (и тем, кто
--- скидывался на прошедший праздник) и тем, кто дарил сам. Кто они, он не
--- узнаёт. false — отправить некому.
+-- скидывался на прошедший праздник) и тем, кто дарил сам. Кто они — и был
+-- ли вообще кто-то — он не узнаёт: ответ всегда true, лимит считается всегда.
 create or replace function public.wl_say_thanks(p_init_data text, p_room_id uuid, p_text text)
 returns boolean
 language plpgsql
@@ -2194,10 +2192,8 @@ begin
       app.room_link(p_room_id));
     v_sent := true;
   end loop;
-  if v_sent then
-    insert into app.thanks (room_id, sender_id) values (p_room_id, v_me);
-  end if;
-  return v_sent;
+  insert into app.thanks (room_id, sender_id) values (p_room_id, v_me);
+  return true;
 end;
 $$;
 
@@ -2570,6 +2566,47 @@ begin
 end;
 $$;
 
+-- Совет для вишлиста — одним и тем же текстом:
+--   всем, у кого есть вишлист, за 16 дней до их праздника;
+--   имениннику, для которого участники сбора попросили «подешевле» (app.pool_nudges).
+-- Так совет ничего не говорит о том, собирают ли на тебя.
+create or replace function app.wishlist_tips(p_today date)
+returns integer
+language plpgsql
+volatile
+set search_path = ''
+as $$
+declare
+  v_sent integer := 0;
+  r record;
+begin
+  for r in
+    select m.room_id, m.user_id, ro.name,
+      exists (
+        select 1 from app.pool_nudges n
+        where n.room_id = m.room_id and n.recipient_id = m.user_id and n.delivered_at is null
+      ) as nudged
+    from app.room_members m
+    join app.rooms ro on ro.id = m.room_id
+    where exists (
+      select 1 from app.gifts g
+      where g.room_id = m.room_id and g.owner_id = m.user_id and g.received_at is null
+    )
+  loop
+    continue when not r.nudged
+      and app.pool_holiday(r.room_id, r.user_id, p_today) - p_today is distinct from 16;
+    perform app.notify(r.user_id, format(
+      '💡 Совет для вишлиста в «%s»: добавьте пару подарков подешевле — так друзьям будет проще выбрать',
+      r.name
+    ), app.room_link(r.room_id));
+    update app.pool_nudges n set delivered_at = now()
+     where n.room_id = r.room_id and n.recipient_id = r.user_id and n.delivered_at is null;
+    v_sent := v_sent + 1;
+  end loop;
+  return v_sent;
+end;
+$$;
+
 -- Напоминания по этапам сбора (участникам сбора), за сколько дней до праздника:
 --   14 — сбор идёт до −12, а пока не хватает ни на один подарок;
 --   11 — сбор так и не набрался: план Б (докинуть, деньгами, попросить подешевле);
@@ -2758,7 +2795,7 @@ begin
 
   perform app.close_birthday_pools(v_today);
   perform app.close_new_year_pools(v_today);
-  v_sent := app.birthday_reminders(v_today) + app.pool_reminders(v_today);
+  v_sent := app.birthday_reminders(v_today) + app.pool_reminders(v_today) + app.wishlist_tips(v_today);
 
   v_days := make_date(extract(year from v_today)::integer + 1, 1, 1) - v_today;
   if v_days not in (14, 7, 3, 1) then

@@ -82,8 +82,6 @@ export interface Bootstrap {
   /** открытая компания; null — компаний пока нет */
   room: Room | null;
   gifts: Gift[];
-  /** скидывается ли мне хоть кто-то — без сумм и числа людей */
-  has_supporters: boolean;
   members: Member[];
   santa: SantaState | null;
 }

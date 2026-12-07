@@ -378,16 +378,11 @@ function MyWishlist({
   return (
     <>
       <div className="flex items-start gap-3 rounded-[16px] bg-card px-4 py-3.5">
-        <span className="text-[22px] leading-none">{boot.has_supporters ? '🤫' : '🔒'}</span>
+        <span className="text-[22px] leading-none">🔒</span>
         <p className="text-[14px] leading-snug">
-          {boot.has_supporters ? (
-            <>
-              <b>Друзья уже скидываются вам на подарок.</b> Кто, сколько и что выберут — секрет до{' '}
-              {boot.room.occasion === 'birthdays' ? 'дня рождения' : 'Нового года'}
-            </>
-          ) : (
-            <>Ваш вишлист видят только участники «{boot.room.name}». Что и сколько соберут — останется сюрпризом</>
-          )}
+          {/* одинаково для всех: имениннику не видно даже, скидывается ли кто-то */}
+          Ваш вишлист видят только участники «{boot.room.name}». Что и сколько соберут — сюрприз до{' '}
+          {boot.room.occasion === 'birthdays' ? 'дня рождения' : 'Нового года'}
         </p>
       </div>
 

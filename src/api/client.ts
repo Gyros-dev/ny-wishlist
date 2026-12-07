@@ -137,7 +137,7 @@ export const api = {
   nudgeRecipient: (roomId: string, friendId: number) =>
     rpc<FriendPayload>('wl_nudge_recipient', { p_room_id: roomId, p_friend_id: friendId }),
 
-  /** «спасибо» всем, кто дарил; false — отправить некому */
+  /** «спасибо» всем, кто дарил; ответ всегда один — кто дарил, имениннику не сообщается */
   sayThanks: (roomId: string, text: string) => rpc<boolean>('wl_say_thanks', { p_room_id: roomId, p_text: text }),
 
   /** Тайный Санта: open (с бюджетом) | join | leave | draw | cancel */

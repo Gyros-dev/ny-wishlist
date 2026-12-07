@@ -219,10 +219,11 @@ describe('приватность', () => {
     assert.ok(!json.includes('1700000') && !json.includes('supporters'));
   });
 
-  test('владелец знает только, что ему скидываются', async () => {
+  test('имениннику не видно даже, скидывается ли кто-то', async () => {
     const res = await rpc('wl_bootstrap', { p_init_data: as(1001), p_room_id: friends.id });
-    assert.equal(res.has_supporters, true);
-    assert.ok(!JSON.stringify(res).includes('1000000'));
+    assert.ok(!('has_supporters' in res));
+    assert.ok(!JSON.stringify(res).includes('1000000'), 'ни сумм');
+    assert.ok(!res.members.some((m) => m.id === 1001), 'своего сбора в списке нет — только сборы на других');
     await rejects(rpc('wl_friend', { p_init_data: as(1001), p_room_id: friends.id, p_friend_id: 1001 }), { message: /нельзя/ });
   });
 });
@@ -1053,9 +1054,16 @@ describe('этапы сбора, ответственный, сроки', () => 
 
     await db.query('delete from app.notifications');
     await rpc('wl_nudge_recipient', { p_init_data: as(1005), p_room_id: room.id, p_friend_id: 1008 });
+    assert.equal((await notes(1008)).length, 0, 'сразу бот не пишет — совет уйдёт утренней рассылкой');
+    await db.query("select app.wishlist_tips('2026-12-05')");
     const [nudge] = await notes(1008);
-    assert.match(nudge.text, /хотят сделать вам подарок.*подешевле/);
-    assert.ok(!/Ирина|Макс|1000|500/.test(nudge.text), 'без подробностей о сборе');
+    assert.match(nudge.text, /^💡 Совет для вишлиста в «Этапы»: добавьте пару подарков подешевле/);
+    assert.ok(!/друз.* хотят|сбор|Ирина|Макс|1000|500/.test(nudge.text), 'ни слова о сборе');
+    // тот же совет за 16 дней до праздника получают все, у кого есть вишлист, — по нему ничего не понять
+    await addGift(1005, 'Шарф', 700);
+    await db.query('delete from app.notifications');
+    await db.query("select app.wishlist_tips('2026-12-16')");
+    assert.equal((await notes(1005))[0].text, nudge.text, 'у Макса сбора нет, а совет тот же');
     await rejects(rpc('wl_nudge_recipient', { p_init_data: as(1006), p_room_id: room.id, p_friend_id: 1008 }), { message: /на этой неделе/ });
     assert.ok((await friend(1006, 1008)).stage.nudged_at);
 
@@ -1072,7 +1080,11 @@ describe('этапы сбора, ответственный, сроки', () => 
     assert.equal(await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: '  ' }), true);
     for (const id of [1005, 1006]) assert.match((await notes(id))[0].text, /Гость благодарит за подарок \(«Этапы»\): Спасибо огромное/);
     assert.equal((await notes(1007)).length, 0, 'кто не скидывался — тому не пишем');
-    assert.equal(await rpc('wl_say_thanks', { p_init_data: as(1005), p_room_id: room.id, p_text: 'ура' }), false, 'Максу никто не дарил');
+    assert.equal(
+      await rpc('wl_say_thanks', { p_init_data: as(1005), p_room_id: room.id, p_text: 'ура' }),
+      true,
+      'Максу никто не дарил, но ответ тот же — по нему не понять, был ли сбор',
+    );
     await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'ещё раз' });
     await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'и ещё' });
     await rejects(rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'хватит' }), { message: /завтра/ });
