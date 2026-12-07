@@ -263,6 +263,7 @@ interface RoomsSheetProps {
   onCreate: () => void;
   onLeave: () => void;
   onOccasion: (occasion: Occasion) => void;
+  onWhatsNew: () => void;
 }
 
 export function RoomsSheet(props: RoomsSheetProps) {
@@ -273,7 +274,7 @@ export function RoomsSheet(props: RoomsSheetProps) {
   );
 }
 
-function RoomsContent({ boot, onSwitch, onInvite, onCreate, onLeave, onOccasion }: RoomsSheetProps) {
+function RoomsContent({ boot, onSwitch, onInvite, onCreate, onLeave, onOccasion, onWhatsNew }: RoomsSheetProps) {
   const isPresent = useIsPresent();
   // шторка без своей кнопки внизу — прячем кнопку экрана под ней
   useMainButton(Layer.sheet, null, isPresent);
@@ -372,6 +373,14 @@ function RoomsContent({ boot, onSwitch, onInvite, onCreate, onLeave, onOccasion 
           </button>
         </div>
       </div>
+
+      <button
+        onClick={onWhatsNew}
+        data-open-whats-new
+        className="flex w-full items-center justify-center gap-2 rounded-[14px] bg-card py-3.5 text-[16px] font-medium text-link"
+      >
+        ✨ Что нового в приложении
+      </button>
 
       <button
         onClick={onLeave}

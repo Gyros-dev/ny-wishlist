@@ -50,6 +50,9 @@
   --color-fill: var(--fill);
   --color-success: var(--success);
   --color-gold: var(--gold);
+  /* подписи «от руки» в «Что нового» и экскурсии */
+  --color-note: #f0743e;
+  --font-note: 'Caveat', 'Segoe Print', 'Comic Sans MS', cursive;
 }
 
 * {

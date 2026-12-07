@@ -221,6 +221,8 @@ create table if not exists app.notifications (
   text text not null,
   created_at timestamptz not null default now()
 );
+-- куда ведёт кнопка «Открыть» под сообщением: startapp-параметр
+alter table app.notifications add column if not exists open text;
 
 create index if not exists notifications_user_idx on app.notifications (user_id, created_at);
 
@@ -286,6 +288,52 @@ create table if not exists app.pool_transfers (
     references app.pledges (room_id, giver_id, recipient_id) on delete cascade
 );
 
+-- Ответственный за сбор: по умолчанию тот, кто скинулся первым; может
+-- передать роль другому участнику сбора. Бот напоминает ему, что пора решить,
+-- кто покупает. Пропадает вместе с его взносом.
+create table if not exists app.pool_organizers (
+  room_id uuid not null,
+  recipient_id bigint not null,
+  organizer_id bigint not null,
+  primary key (room_id, recipient_id),
+  foreign key (room_id, organizer_id, recipient_id)
+    references app.pledges (room_id, giver_id, recipient_id) on delete cascade
+);
+
+-- «Попросить добавить подарки подешевле» — не чаще раза в неделю на сбор
+create table if not exists app.pool_nudges (
+  room_id uuid not null,
+  recipient_id bigint not null,
+  sent_at timestamptz not null default now(),
+  primary key (room_id, recipient_id),
+  foreign key (room_id, recipient_id) references app.room_members (room_id, user_id) on delete cascade
+);
+
+-- Кто скидывался на прошедший праздник: когда сбор закрывается, взносы
+-- удаляются, а «спасибо» от именинника ещё должно до них дойти
+create table if not exists app.pool_history (
+  room_id uuid not null,
+  recipient_id bigint not null,
+  giver_id bigint not null,
+  closed_at timestamptz not null default now(),
+  primary key (room_id, recipient_id, giver_id),
+  foreign key (room_id, recipient_id) references app.room_members (room_id, user_id) on delete cascade,
+  foreign key (room_id, giver_id) references app.room_members (room_id, user_id) on delete cascade
+);
+
+-- «Спасибо» от именинника — не чаще трёх раз в сутки на компанию
+create table if not exists app.thanks (
+  id bigint generated always as identity primary key,
+  room_id uuid not null references app.rooms (id) on delete cascade,
+  sender_id bigint not null references app.users (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+-- Покупка: подарки из вишлиста или — если не хватает ни на один — деньгами
+alter table app.pool_purchases add column if not exists kind text not null default 'gifts';
+alter table app.pool_purchases drop constraint if exists pool_purchases_kind_check;
+alter table app.pool_purchases add constraint pool_purchases_kind_check check (kind in ('gifts', 'money'));
+
 -- День рождения: только день и месяц, год не нужен. Один на все компании.
 alter table app.users add column if not exists birthday_month smallint;
 alter table app.users add column if not exists birthday_day smallint;
@@ -324,6 +372,10 @@ alter table app.notifications enable row level security;
 alter table app.santa enable row level security;
 alter table app.santa_members enable row level security;
 alter table app.pool_transfers enable row level security;
+alter table app.pool_organizers enable row level security;
+alter table app.pool_nudges enable row level security;
+alter table app.pool_history enable row level security;
+alter table app.thanks enable row level security;
 
 -- ---------------------------------------------------------------------------
 -- Проверка Telegram initData
@@ -540,6 +592,187 @@ as $$
   ) v;
 $$;
 
+-- Праздник, к которому идёт сбор: ближайший Новый год или день рождения
+-- получателя; первую неделю после праздника — прошедший. null — день
+-- рождения не указан.
+create or replace function app.pool_holiday(p_room_id uuid, p_recipient_id bigint, p_today date)
+returns date
+language plpgsql
+stable
+set search_path = ''
+as $$
+begin
+  return (select case ro.occasion
+    when 'new_year' then case
+      when p_today - make_date(extract(year from p_today)::integer, 1, 1) < 7
+        then make_date(extract(year from p_today)::integer, 1, 1)
+      else make_date(extract(year from p_today)::integer + 1, 1, 1)
+    end
+    else case
+      when u.birthday_month is null then null
+      when p_today - app.last_birthday(u.birthday_month, u.birthday_day, p_today) < 7
+        then app.last_birthday(u.birthday_month, u.birthday_day, p_today)
+      else app.next_birthday(u.birthday_month, u.birthday_day, p_today)
+    end
+  end
+  from app.rooms ro, app.users u
+  where ro.id = p_room_id and u.id = p_recipient_id);
+end;
+$$;
+
+-- Ответственный за сбор: назначенный или тот, кто скинулся первым
+create or replace function app.pool_organizer(p_room_id uuid, p_recipient_id bigint)
+returns bigint
+language sql
+stable
+set search_path = ''
+as $$
+  select coalesce(
+    (select o.organizer_id from app.pool_organizers o
+     where o.room_id = p_room_id and o.recipient_id = p_recipient_id),
+    (select p.giver_id from app.pledges p
+     where p.room_id = p_room_id and p.recipient_id = p_recipient_id
+     order by p.created_at, p.giver_id limit 1)
+  );
+$$;
+
+-- Что покупаем: выбранное голосами, а если голосов нет и голосование уже
+-- закрыто (p_fallback) — самые недорогие подарки, на которые хватает вместе
+create or replace function app.final_gifts(p_room_id uuid, p_recipient_id bigint, p_fallback boolean)
+returns uuid[]
+language plpgsql
+stable
+set search_path = ''
+as $$
+declare
+  v_gifts uuid[] := app.picked_gifts(p_room_id, p_recipient_id);
+  v_budget numeric;
+  r record;
+begin
+  if cardinality(v_gifts) > 0 or not p_fallback then
+    return v_gifts;
+  end if;
+  select coalesce(sum(p.amount), 0) into v_budget
+  from app.pledges p where p.room_id = p_room_id and p.recipient_id = p_recipient_id;
+  for r in
+    select g.id, g.price from app.gifts g
+    where g.room_id = p_room_id and g.owner_id = p_recipient_id and g.received_at is null
+      and not exists (select 1 from app.reservations rv where rv.gift_id = g.id)
+    order by g.price, g.created_at, g.id
+  loop
+    exit when r.price > v_budget;
+    v_gifts := v_gifts || r.id;
+    v_budget := v_budget - r.price;
+  end loop;
+  return v_gifts;
+end;
+$$;
+
+-- Этап сбора и его сроки:
+--   collecting — пока не хватает ни на один подарок;
+--   choosing   — на что-то хватает, участники голосуют;
+--   buying     — все проголосовали или голосование закрылось по сроку и
+--                понятно, что покупать, либо покупку уже взяли;
+--   gifted     — куплено.
+-- Сроки от праздника: сбор — до −12 дней, голосование — до −9, покупка — до
+-- −4. Когда голосование закрыто (срок прошёл или покупку взяли), набор
+-- подарков больше не меняется. Без даты праздника сроков нет.
+create or replace function app.pool_state(p_room_id uuid, p_recipient_id bigint, p_today date)
+returns jsonb
+language plpgsql
+stable
+set search_path = ''
+as $$
+declare
+  v_holiday date := app.pool_holiday(p_room_id, p_recipient_id, p_today);
+  v_total numeric;
+  v_cheapest bigint;
+  v_purchase app.pool_purchases;
+  v_decided boolean := app.pool_decided(p_room_id, p_recipient_id);
+  v_votes_open boolean;
+  v_final uuid[];
+  v_stage text;
+begin
+  select coalesce(sum(p.amount), 0) into v_total
+  from app.pledges p where p.room_id = p_room_id and p.recipient_id = p_recipient_id;
+  select min(g.price) into v_cheapest
+  from app.gifts g
+  where g.room_id = p_room_id and g.owner_id = p_recipient_id and g.received_at is null
+    and not exists (select 1 from app.reservations rv where rv.gift_id = g.id);
+  select pp.* into v_purchase from app.pool_purchases pp
+  where pp.room_id = p_room_id and pp.recipient_id = p_recipient_id;
+
+  v_votes_open := v_purchase.room_id is null and (v_holiday is null or p_today <= v_holiday - 9);
+  v_final := case
+    when v_purchase.room_id is not null then v_purchase.gift_ids
+    else app.final_gifts(p_room_id, p_recipient_id, not v_votes_open)
+  end;
+  v_stage := case
+    when v_purchase.status = 'bought' then 'gifted'
+    when v_purchase.room_id is not null then 'buying'
+    when v_total >= v_cheapest and cardinality(v_final) > 0 and (v_decided or not v_votes_open) then 'buying'
+    when v_total >= v_cheapest then 'choosing'
+    else 'collecting'
+  end;
+  return jsonb_build_object(
+    'stage', v_stage,
+    'holiday', v_holiday,
+    'collect_until', v_holiday - 12,
+    'vote_until', v_holiday - 9,
+    'buy_until', v_holiday - 4,
+    'votes_open', v_votes_open,
+    'decided', v_decided,
+    'final_ids', to_jsonb(v_final)
+  );
+end;
+$$;
+
+-- Этап сбора глазами участника: сроки, что выбрано и что нужно от него.
+-- Подробности (кто голосовал, кто отвечает, что покупаем) — только
+-- участникам сбора.
+create or replace function app.pool_brief(p_room_id uuid, p_recipient_id bigint, p_me bigint)
+returns jsonb
+language plpgsql
+stable
+set search_path = ''
+as $$
+declare
+  v_state jsonb := app.pool_state(p_room_id, p_recipient_id, app.local_today());
+  v_support boolean := exists (
+    select 1 from app.pledges p
+    where p.room_id = p_room_id and p.recipient_id = p_recipient_id and p.giver_id = p_me
+  );
+  v_final uuid[] := array(select jsonb_array_elements_text(v_state -> 'final_ids')::uuid);
+begin
+  return (v_state - 'final_ids') || jsonb_build_object(
+    'i_support', v_support,
+    'i_voted', exists (
+      select 1 from app.votes v
+      where v.room_id = p_room_id and v.recipient_id = p_recipient_id and v.voter_id = p_me
+    ),
+    'organizer_is_me', v_support and app.pool_organizer(p_room_id, p_recipient_id) = p_me,
+    'buyer_is_me', exists (
+      select 1 from app.pool_purchases pp
+      where pp.room_id = p_room_id and pp.recipient_id = p_recipient_id and pp.buyer_id = p_me
+    ),
+    'voted_count', case when v_support then (
+      select count(distinct v.voter_id) from app.votes v
+      where v.room_id = p_room_id and v.recipient_id = p_recipient_id
+    ) end,
+    'supporter_count', case when v_support then (
+      select count(*) from app.pledges p where p.room_id = p_room_id and p.recipient_id = p_recipient_id
+    ) end,
+    'final_gifts', case when v_support then coalesce((
+      select jsonb_agg(jsonb_build_object('id', g.id, 'emoji', g.emoji, 'title', g.title) order by g.price)
+      from app.gifts g where g.id = any (v_final)
+    ), '[]'::jsonb) end,
+    'nudged_at', case when v_support then (
+      select n.sent_at from app.pool_nudges n where n.room_id = p_room_id and n.recipient_id = p_recipient_id
+    ) end
+  );
+end;
+$$;
+
 -- Сколько участнику перевести покупателю: взнос — это «сколько готов
 -- потратить», а выбранное может стоить меньше собранного. Поэтому каждый
 -- платит пропорционально своему взносу, с округлением вверх (покупатель не
@@ -556,12 +789,15 @@ as $$
   end
   from app.pool_purchases pp
   cross join lateral (
-    select coalesce(sum(g.price), 0) as cost from app.gifts g where g.id = any (pp.gift_ids)
-  ) c
-  cross join lateral (
     select coalesce(sum(p.amount), 0) as total from app.pledges p
     where p.room_id = pp.room_id and p.recipient_id = pp.recipient_id
   ) t
+  -- деньгами дарят всё собранное, подарками — сколько стоит выбранное
+  cross join lateral (
+    select case when pp.kind = 'money' then t.total
+      else (select coalesce(sum(g.price), 0) from app.gifts g where g.id = any (pp.gift_ids))
+    end as cost
+  ) c
   left join app.pledges pl
     on pl.room_id = pp.room_id and pl.recipient_id = pp.recipient_id and pl.giver_id = p_giver_id
   where pp.room_id = p_room_id and pp.recipient_id = p_recipient_id;
@@ -610,15 +846,32 @@ as $$
 $$;
 
 -- Сегодняшняя дата в часовом поясе напоминаний
+-- ('today', 'ГГГГ-ММ-ДД') в app.settings подменяет дату — только для тестов
 create or replace function app.local_today()
 returns date
 language sql
 stable
 set search_path = ''
 as $$
-  select (now() at time zone coalesce(
-    (select s.value from app.settings s where s.key = 'reminder_timezone'), 'UTC'
-  ))::date;
+  select coalesce(
+    (select s.value::date from app.settings s where s.key = 'today'),
+    (now() at time zone coalesce(
+      (select s.value from app.settings s where s.key = 'reminder_timezone'), 'UTC'
+    ))::date
+  );
+$$;
+
+-- «20 декабря»
+create or replace function app.date_text(p_date date)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select extract(day from p_date)::integer || ' ' || (array[
+    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+  ])[extract(month from p_date)::integer];
 $$;
 
 -- День рождения в заданном году; 29 февраля в невисокосный год — 28-го
@@ -676,9 +929,35 @@ as $$
   end;
 $$;
 
+-- startapp-параметры для кнопки «Открыть»: f… — вишлист друга (сбор на
+-- него), h… — главный экран компании
+create or replace function app.pool_link(p_room_id uuid, p_recipient_id bigint)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select 'f' || replace(p_room_id::text, '-', '') || '_' || p_recipient_id;
+$$;
+
+create or replace function app.room_link(p_room_id uuid)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select 'h' || replace(p_room_id::text, '-', '');
+$$;
+
+drop function if exists app.notify(bigint, text);
+drop function if exists app.notify_room(uuid, bigint, text);
+
 -- Сообщение от бота в личку. Пишется в журнал и, если есть pg_net и токен,
 -- уходит в Telegram после коммита. Ошибки не ломают основное действие.
-create or replace function app.notify(p_user_id bigint, p_text text)
+-- p_open — куда ведёт кнопка «Открыть» под сообщением (startapp-параметр).
+-- Кнопка появляется, если в app.settings задан app_link — ссылка на
+-- мини-приложение, например https://t.me/<бот>.
+create or replace function app.notify(p_user_id bigint, p_text text, p_open text default null)
 returns void
 language plpgsql
 volatile
@@ -686,8 +965,10 @@ set search_path = ''
 as $$
 declare
   v_token text;
+  v_link text;
+  v_body jsonb;
 begin
-  insert into app.notifications (user_id, text) values (p_user_id, p_text);
+  insert into app.notifications (user_id, text, open) values (p_user_id, p_text, p_open);
   select s.value into v_token from app.settings s where s.key = 'bot_token';
   if v_token is null or not exists (
     select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -695,9 +976,16 @@ begin
   ) then
     return;
   end if;
+  v_body := jsonb_build_object('chat_id', p_user_id, 'text', p_text, 'disable_web_page_preview', true);
+  select s.value into v_link from app.settings s where s.key = 'app_link';
+  if p_open is not null and v_link is not null then
+    v_body := v_body || jsonb_build_object('reply_markup', jsonb_build_object('inline_keyboard', jsonb_build_array(
+      jsonb_build_array(jsonb_build_object('text', 'Открыть', 'url', rtrim(v_link, '/') || '?startapp=' || p_open))
+    )));
+  end if;
   execute 'select net.http_post(url := $1, body := $2, headers := $3)'
     using 'https://api.telegram.org/bot' || v_token || '/sendMessage',
-          jsonb_build_object('chat_id', p_user_id, 'text', p_text, 'disable_web_page_preview', true),
+          v_body,
           '{"Content-Type": "application/json"}'::jsonb;
 exception when others then
   raise notice 'notify failed: %', sqlerrm;
@@ -718,13 +1006,13 @@ begin
     select p.giver_id from app.pledges p
     where p.room_id = p_room_id and p.recipient_id = p_recipient_id and p.giver_id is distinct from p_except
   loop
-    perform app.notify(r.giver_id, p_text);
+    perform app.notify(r.giver_id, p_text, app.pool_link(p_room_id, p_recipient_id));
   end loop;
 end;
 $$;
 
--- Всем участникам компании, кроме p_except
-create or replace function app.notify_room(p_room_id uuid, p_except bigint, p_text text)
+-- Всем участникам компании, кроме p_except; кнопка ведёт в компанию или в p_open
+create or replace function app.notify_room(p_room_id uuid, p_except bigint, p_text text, p_open text default null)
 returns void
 language plpgsql
 volatile
@@ -737,7 +1025,7 @@ begin
     select m.user_id from app.room_members m
     where m.room_id = p_room_id and m.user_id is distinct from p_except
   loop
-    perform app.notify(r.user_id, p_text);
+    perform app.notify(r.user_id, p_text, coalesce(p_open, app.room_link(p_room_id)));
   end loop;
 end;
 $$;
@@ -895,11 +1183,16 @@ as $$
     'decided', app.pool_decided(p_room_id, p_friend),
     -- участники сбора и ссылка на их чат — только для самих участников
     'supporters', case when pool.i_support then (
-      select jsonb_agg(app.user_json(s) || jsonb_build_object('is_me', s.id = p_me) order by p.created_at, s.id)
+      select jsonb_agg(app.user_json(s) || jsonb_build_object(
+        'is_me', s.id = p_me,
+        'is_organizer', s.id = app.pool_organizer(p_room_id, p_friend)
+      ) order by p.created_at, s.id)
       from app.pledges p
       join app.users s on s.id = p.giver_id
       where p.room_id = p_room_id and p.recipient_id = p_friend
     ) end,
+    -- этап сбора, сроки и что нужно от меня
+    'stage', app.pool_brief(p_room_id, p_friend, p_me),
     'pool_chat', case when pool.i_support then (
       select jsonb_build_object(
         'link', c.invite_link,
@@ -914,6 +1207,7 @@ as $$
     'purchase', (
       select jsonb_build_object(
         'status', pc.status,
+        'kind', pc.kind,
         'buyer', case when pool.i_support then pc.buyer end,
         'is_me', pc.buyer_id = p_me,
         'gifts', coalesce((
@@ -921,7 +1215,11 @@ as $$
           from app.gifts g where g.id = any (pc.gift_ids)
         ), '[]'::jsonb),
         -- сколько стоит выбранное (это сумма цен из списка — не секрет)
-        'cost', (select coalesce(sum(g.price), 0) from app.gifts g where g.id = any (pc.gift_ids)),
+        -- деньгами — это всё собранное: сумму видит только тот, кто передаёт
+        'cost', case
+          when pc.kind = 'money' then case when pc.buyer_id = p_me then pool.total end
+          else (select coalesce(sum(g.price), 0) from app.gifts g where g.id = any (pc.gift_ids))
+        end,
         -- сколько перевести мне — видно только мне самому
         'my_share', case when pool.i_support then app.pool_share(p_room_id, p_friend, p_me) end,
         'transferred', exists (
@@ -1057,6 +1355,8 @@ begin
             where pp.room_id = m.room_id and pp.recipient_id = u.id
           ),
           'my_pledge', mine.amount,
+          -- этап сбора и что нужно от меня — для «Что от вас нужно»
+          'pool', case when gs.pool_count > 0 then app.pool_brief(m.room_id, u.id, v_me) end,
           -- покупку взял кто-то другой, а я ещё не отметил «перевёл»
           'transfer_due', (
             select jsonb_build_object('amount', app.pool_share(m.room_id, u.id, v_me), 'buyer', b.first_name)
@@ -1392,7 +1692,7 @@ begin
         '🎁 У %s появился вишлист в «%s». Загляните — можно скинуться вместе',
         (select u.first_name from app.users u where u.id = v_me),
         (select r.name from app.rooms r where r.id = p_room_id)
-      ));
+      ), app.pool_link(p_room_id, v_me));
     end if;
   else
     update app.gifts g
@@ -1638,6 +1938,14 @@ begin
   ) then
     raise exception 'Подарок уже куплен — голосование закрыто';
   end if;
+  if exists (
+    select 1 from app.pool_purchases pp where pp.room_id = p_room_id and pp.recipient_id = p_friend_id
+  ) then
+    raise exception 'Покупку уже взяли — набор подарков зафиксирован';
+  end if;
+  if not (app.pool_state(p_room_id, p_friend_id, app.local_today()) ->> 'votes_open')::boolean then
+    raise exception 'Голосование закрыто по сроку — покупаем то, что выбрали';
+  end if;
   v_was_decided := app.pool_decided(p_room_id, p_friend_id);
 
   if coalesce(p_on, true) then
@@ -1708,21 +2016,36 @@ begin
   select pp.* into v_purchase from app.pool_purchases pp
   where pp.room_id = p_room_id and pp.recipient_id = p_friend_id;
 
-  if p_action = 'take' then
+  if p_action = 'take_money' then
     if v_purchase.buyer_id is not null and v_purchase.buyer_id <> v_me then
       raise exception 'Покупку уже взял(а) %', (select u.first_name from app.users u where u.id = v_purchase.buyer_id);
     end if;
-    v_gifts := app.picked_gifts(p_room_id, p_friend_id);
+    insert into app.pool_purchases (room_id, recipient_id, buyer_id, status, gift_ids, kind)
+    values (p_room_id, p_friend_id, v_me, 'buying', '{}', 'money')
+    on conflict (room_id, recipient_id) do update
+      set gift_ids = '{}', kind = 'money', status = 'buying', updated_at = now();
+    perform app.notify_pool(p_room_id, p_friend_id, v_me, format(
+      '💌 %s предлагает подарить деньгами (кому: %s) и соберёт их. Сколько перевести вам — в приложении',
+      v_me_name, v_friend_name
+    ));
+  elsif p_action = 'take' then
+    if v_purchase.buyer_id is not null and v_purchase.buyer_id <> v_me then
+      raise exception 'Покупку уже взял(а) %', (select u.first_name from app.users u where u.id = v_purchase.buyer_id);
+    end if;
+    v_gifts := app.final_gifts(
+      p_room_id, p_friend_id,
+      not (app.pool_state(p_room_id, p_friend_id, app.local_today()) ->> 'votes_open')::boolean
+    );
     if cardinality(v_gifts) = 0 then
       if exists (select 1 from app.votes v where v.room_id = p_room_id and v.recipient_id = p_friend_id) then
         raise exception 'На выбранные подарки пока не хватает — дождитесь взносов или проголосуйте за другое';
       end if;
       raise exception 'Сначала проголосуйте: пока не выбрано, что покупать';
     end if;
-    insert into app.pool_purchases (room_id, recipient_id, buyer_id, status, gift_ids)
-    values (p_room_id, p_friend_id, v_me, 'buying', v_gifts)
+    insert into app.pool_purchases (room_id, recipient_id, buyer_id, status, gift_ids, kind)
+    values (p_room_id, p_friend_id, v_me, 'buying', v_gifts, 'gifts')
     on conflict (room_id, recipient_id) do update
-      set gift_ids = excluded.gift_ids, status = 'buying', updated_at = now();
+      set gift_ids = excluded.gift_ids, kind = 'gifts', status = 'buying', updated_at = now();
     perform app.notify_pool(p_room_id, p_friend_id, v_me, format(
       '🛍 %s берёт на себя покупку (кому: %s): %s. Сколько перевести вам — в приложении',
       v_me_name, v_friend_name, app.gift_titles(v_gifts)
@@ -1753,6 +2076,128 @@ begin
   end if;
 
   return app.friend_payload(p_room_id, v_me, p_friend_id);
+end;
+$$;
+
+-- Ответственный передаёт роль другому участнику сбора
+create or replace function public.wl_set_organizer(p_init_data text, p_room_id uuid, p_friend_id bigint, p_user_id bigint)
+returns jsonb
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_me bigint := app.auth(p_init_data);
+begin
+  perform app.require_member(p_room_id, v_me);
+  if app.pool_organizer(p_room_id, p_friend_id) is distinct from v_me then
+    raise exception 'Передать роль может только ответственный за сбор';
+  end if;
+  if not exists (
+    select 1 from app.pledges p
+    where p.room_id = p_room_id and p.recipient_id = p_friend_id and p.giver_id = p_user_id
+  ) then
+    raise exception 'Ответственным может быть только участник сбора';
+  end if;
+  insert into app.pool_organizers (room_id, recipient_id, organizer_id)
+  values (p_room_id, p_friend_id, p_user_id)
+  on conflict (room_id, recipient_id) do update set organizer_id = excluded.organizer_id;
+  if p_user_id <> v_me then
+    perform app.notify(p_user_id, format(
+      '⭐ Теперь вы отвечаете за сбор (кому: %s). Бот подскажет, когда пора решить, кто покупает',
+      (select u.first_name from app.users u where u.id = p_friend_id)
+    ), app.pool_link(p_room_id, p_friend_id));
+  end if;
+  return app.friend_payload(p_room_id, v_me, p_friend_id);
+end;
+$$;
+
+-- «Попросить добавить подарки подешевле»: имениннику уходит анонимная
+-- просьба, без подробностей о сборе
+create or replace function public.wl_nudge_recipient(p_init_data text, p_room_id uuid, p_friend_id bigint)
+returns jsonb
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_me bigint := app.auth(p_init_data);
+begin
+  perform app.require_member(p_room_id, v_me);
+  if not exists (
+    select 1 from app.pledges p
+    where p.room_id = p_room_id and p.recipient_id = p_friend_id and p.giver_id = v_me
+  ) then
+    raise exception 'Попросить могут участники сбора';
+  end if;
+  if exists (
+    select 1 from app.pool_nudges n
+    where n.room_id = p_room_id and n.recipient_id = p_friend_id and n.sent_at > now() - interval '7 days'
+  ) then
+    raise exception 'Уже попросили на этой неделе — попробуйте позже';
+  end if;
+  insert into app.pool_nudges (room_id, recipient_id) values (p_room_id, p_friend_id)
+  on conflict (room_id, recipient_id) do update set sent_at = now();
+  perform app.notify(p_friend_id, format(
+    '🎁 Друзья в «%s» хотят сделать вам подарок. Добавьте в вишлист пару вариантов подешевле — так им будет проще выбрать',
+    (select r.name from app.rooms r where r.id = p_room_id)
+  ), app.room_link(p_room_id));
+  return app.friend_payload(p_room_id, v_me, p_friend_id);
+end;
+$$;
+
+-- «Спасибо» от именинника всем, кто ему дарил: участникам сбора (и тем, кто
+-- скидывался на прошедший праздник) и тем, кто дарил сам. Кто они, он не
+-- узнаёт. false — отправить некому.
+create or replace function public.wl_say_thanks(p_init_data text, p_room_id uuid, p_text text)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_me bigint := app.auth(p_init_data);
+  v_text text := btrim(coalesce(p_text, ''));
+  v_name text;
+  v_room text;
+  v_sent boolean := false;
+  r record;
+begin
+  perform app.require_member(p_room_id, v_me);
+  if v_text = '' then
+    v_text := 'Спасибо огромное! 🎉';
+  end if;
+  if char_length(v_text) > 300 then
+    raise exception 'Слишком длинно — до 300 символов';
+  end if;
+  if (
+    select count(*) from app.thanks t
+    where t.room_id = p_room_id and t.sender_id = v_me and t.created_at > now() - interval '1 day'
+  ) >= 3 then
+    raise exception 'Спасибо уже отправлено — ещё раз можно будет завтра';
+  end if;
+  select u.first_name into v_name from app.users u where u.id = v_me;
+  select ro.name into v_room from app.rooms ro where ro.id = p_room_id;
+
+  for r in
+    select p.giver_id as user_id from app.pledges p where p.room_id = p_room_id and p.recipient_id = v_me
+    union
+    select h.giver_id from app.pool_history h
+    where h.room_id = p_room_id and h.recipient_id = v_me and h.closed_at > now() - interval '60 days'
+    union
+    select rv.reserver_id from app.reservations rv where rv.room_id = p_room_id and rv.owner_id = v_me
+  loop
+    perform app.notify(r.user_id, format('💌 %s благодарит за подарок («%s»): %s', v_name, v_room, v_text),
+      app.room_link(p_room_id));
+    v_sent := true;
+  end loop;
+  if v_sent then
+    insert into app.thanks (room_id, sender_id) values (p_room_id, v_me);
+  end if;
+  return v_sent;
 end;
 $$;
 
@@ -1793,7 +2238,7 @@ begin
         '💸 %s перевёл(а) свою часть (кому: %s)',
         (select u.first_name from app.users u where u.id = v_me),
         (select u.first_name from app.users u where u.id = p_friend_id)
-      ));
+      ), app.pool_link(p_room_id, p_friend_id));
     end if;
   else
     delete from app.pool_transfers t
@@ -1888,7 +2333,7 @@ begin
       perform app.notify(r.user_id, format(
         '🎅 Тайный Санта в «%s»: вы дарите подарок — %s. Это секрет! Вишлист — в приложении%s',
         v_room.name, r.first_name, coalesce(', бюджет до ' || v_santa.budget || ' ' || v_room.currency, '')
-      ));
+      ), app.room_link(p_room_id));
     end loop;
   elsif p_action = 'cancel' then
     delete from app.santa sa where sa.room_id = p_room_id;
@@ -2023,6 +2468,11 @@ begin
     if v_purchase.status = 'bought' then
       v_given := v_purchase.gift_ids;
     end if;
+    -- кто скидывался — чтобы «спасибо» от именинника дошло и после закрытия
+    insert into app.pool_history (room_id, recipient_id, giver_id)
+    select p.room_id, p.recipient_id, p.giver_id from app.pledges p
+    where p.room_id = p_room_id and p.recipient_id = p_recipient_id
+    on conflict (room_id, recipient_id, giver_id) do update set closed_at = now();
     delete from app.pool_purchases pp where pp.room_id = p_room_id and pp.recipient_id = p_recipient_id;
     delete from app.votes v where v.room_id = p_room_id and v.recipient_id = p_recipient_id;
     delete from app.pledges p where p.room_id = p_room_id and p.recipient_id = p_recipient_id;
@@ -2049,7 +2499,7 @@ begin
     perform app.notify(p_recipient_id, format(
       '%s В «%s» отметили подаренным: %s. Если что-то не так — верните подарок в вишлист',
       p_greeting, (select ro.name from app.rooms ro where ro.id = p_room_id), app.gift_titles(v_given)
-    ));
+    ), app.room_link(p_room_id));
   end if;
   return v_did;
 end;
@@ -2120,6 +2570,105 @@ begin
 end;
 $$;
 
+-- Напоминания по этапам сбора (участникам сбора), за сколько дней до праздника:
+--   14 — сбор идёт до −12, а пока не хватает ни на один подарок;
+--   11 — сбор так и не набрался: план Б (докинуть, деньгами, попросить подешевле);
+--   10 — завтра закрывается голосование — тем, кто не голосовал;
+--    8, 5 — голосование закрыто, а покупку никто не взял — ответственному и остальным;
+--    5, 3 — покупку взяли: перевести свою часть; покупателю (за 3) — отметить «Куплено».
+create or replace function app.pool_reminders(p_today date)
+returns integer
+language plpgsql
+volatile
+set search_path = ''
+as $$
+declare
+  v_sent integer := 0;
+  v_state jsonb;
+  v_days integer;
+  v_stage text;
+  v_who text;
+  v_org bigint;
+  v_purchase app.pool_purchases;
+  v_final uuid[];
+  r record;
+  s record;
+begin
+  for r in
+    select distinct p.room_id, p.recipient_id, ro.name as room_name, u.first_name
+    from app.pledges p
+    join app.rooms ro on ro.id = p.room_id
+    join app.users u on u.id = p.recipient_id
+  loop
+    v_state := app.pool_state(r.room_id, r.recipient_id, p_today);
+    continue when v_state ->> 'holiday' is null;
+    v_stage := v_state ->> 'stage';
+    continue when v_stage = 'gifted';
+    v_days := (v_state ->> 'holiday')::date - p_today;
+    v_who := format('кому: %s, «%s»', r.first_name, r.room_name);
+    v_org := app.pool_organizer(r.room_id, r.recipient_id);
+    v_final := array(select jsonb_array_elements_text(v_state -> 'final_ids')::uuid);
+    select pp.* into v_purchase from app.pool_purchases pp
+    where pp.room_id = r.room_id and pp.recipient_id = r.recipient_id;
+
+    for s in
+      select p.giver_id,
+        exists (select 1 from app.votes v where v.room_id = p.room_id and v.recipient_id = p.recipient_id and v.voter_id = p.giver_id) as voted,
+        exists (select 1 from app.pool_transfers t where t.room_id = p.room_id and t.recipient_id = p.recipient_id and t.giver_id = p.giver_id) as transferred
+      from app.pledges p
+      where p.room_id = r.room_id and p.recipient_id = r.recipient_id
+    loop
+      if v_stage = 'collecting' and v_days = 14 then
+        perform app.notify(s.giver_id, format(
+          '⏳ Сбор на подарок (%s) идёт до %s, а пока не хватает ни на один подарок. Позовите ещё людей или докиньте',
+          v_who, app.date_text((v_state ->> 'collect_until')::date)
+        ), app.pool_link(r.room_id, r.recipient_id));
+      elsif v_stage = 'collecting' and v_days = 11 then
+        perform app.notify(s.giver_id, format(
+          '⚠️ Сбор (%s) не набрал ни на один подарок. Можно докинуть, подарить деньгами или попросить добавить подарки подешевле',
+          v_who
+        ), app.pool_link(r.room_id, r.recipient_id));
+      elsif v_stage = 'choosing' and v_days = 10 and not s.voted then
+        perform app.notify(s.giver_id, format(
+          '🗳 Завтра закрывается голосование (%s) — выберите подарки', v_who
+        ), app.pool_link(r.room_id, r.recipient_id));
+      elsif v_stage = 'buying' and v_purchase.room_id is null and v_days in (8, 5) then
+        perform app.notify(s.giver_id, case
+          when s.giver_id = v_org then format(
+            '⭐ %sПокупаем: %s (%s). Вы отвечаете за сбор — возьмите покупку или договоритесь, кто купит',
+            case when v_days = 5 then 'До праздника 5 дней, а покупку никто не взял. ' else 'Голосование закрыто. ' end,
+            app.gift_titles(v_final), v_who
+          )
+          else format(
+            '🛍 %sПокупаем: %s (%s). Кто купит? Возьмите покупку в приложении',
+            case when v_days = 5 then 'До праздника 5 дней, а покупку никто не взял. ' else 'Голосование закрыто. ' end,
+            app.gift_titles(v_final), v_who
+          )
+        end, app.pool_link(r.room_id, r.recipient_id));
+      elsif v_purchase.status = 'buying' and v_days in (5, 3) then
+        if s.giver_id = v_purchase.buyer_id then
+          if v_days = 3 then
+            perform app.notify(s.giver_id, format(
+              '🛍 Вы покупаете подарок (%s) — отметьте «Куплено», когда купите', v_who
+            ), app.pool_link(r.room_id, r.recipient_id));
+          end if;
+        elsif not s.transferred then
+          perform app.notify(s.giver_id, format(
+            '💸 Не забудьте перевести свою часть покупателю (%s) — сумма в приложении', v_who
+          ), app.pool_link(r.room_id, r.recipient_id));
+        else
+          continue;
+        end if;
+      else
+        continue;
+      end if;
+      v_sent := v_sent + 1;
+    end loop;
+  end loop;
+  return v_sent;
+end;
+$$;
+
 -- Напоминания перед днями рождения: всем в компании, кроме именинника, — за
 -- 14, 7, 3 и 1 день; имениннику с пустым вишлистом — за 14 и 7 дней; в сам
 -- день рождения — поздравление.
@@ -2142,27 +2691,25 @@ begin
     join app.users u on u.id = m.user_id and u.birthday_month is not null
     where app.next_birthday(u.birthday_month, u.birthday_day, p_today) - p_today in (14, 7, 3, 1)
   loop
-    -- остальным в компании, если подарок ещё не куплен: кто в сборе —
-    -- договориться о покупке, остальным — заглянуть в вишлист
+    -- остальным в компании, кто ещё не в сборе, — заглянуть в вишлист
+    -- (участникам сбора бот пишет по его этапам, см. app.pool_reminders)
     for o in
-      select om.user_id, exists (
-        select 1 from app.pledges p
-        where p.room_id = r.room_id and p.recipient_id = r.user_id and p.giver_id = om.user_id
-      ) as supports
+      select om.user_id
       from app.room_members om
       where om.room_id = r.room_id and om.user_id <> r.user_id
+        and not exists (
+          select 1 from app.pledges p
+          where p.room_id = r.room_id and p.recipient_id = r.user_id and p.giver_id = om.user_id
+        )
         and not exists (
           select 1 from app.pool_purchases pp
           where pp.room_id = r.room_id and pp.recipient_id = r.user_id and pp.status = 'bought'
         )
     loop
       perform app.notify(o.user_id, format(
-        case when o.supports
-          then '🎂 Через %s день рождения: %s («%s»). Сбор ещё не закрыт — договоритесь, кто покупает'
-          else '🎂 Через %s день рождения: %s («%s»). Загляните в вишлист — можно скинуться вместе с остальными'
-        end,
+        '🎂 Через %s день рождения: %s («%s»). Загляните в вишлист — можно скинуться вместе с остальными',
         app.days_text(r.days), r.first_name, r.room_name
-      ));
+      ), app.pool_link(r.room_id, r.user_id));
       v_sent := v_sent + 1;
     end loop;
 
@@ -2173,7 +2720,7 @@ begin
       perform app.notify(r.user_id, format(
         '🎂 Через %s ваш день рождения, а вишлист в «%s» пока пустой. Добавьте пару желаний — друзьям будет из чего выбрать',
         app.days_text(r.days), r.room_name
-      ));
+      ), app.room_link(r.room_id));
       v_sent := v_sent + 1;
     end if;
   end loop;
@@ -2211,7 +2758,7 @@ begin
 
   perform app.close_birthday_pools(v_today);
   perform app.close_new_year_pools(v_today);
-  v_sent := app.birthday_reminders(v_today);
+  v_sent := app.birthday_reminders(v_today) + app.pool_reminders(v_today);
 
   v_days := make_date(extract(year from v_today)::integer + 1, 1, 1) - v_today;
   if v_days not in (14, 7, 3, 1) then
@@ -2220,7 +2767,7 @@ begin
 
   -- пустой вишлист в новогодней компании, где есть ещё кто-то
   for r in
-    select m.user_id, ro.name
+    select m.user_id, ro.name, m.room_id
     from app.room_members m
     join app.rooms ro on ro.id = m.room_id and ro.occasion = 'new_year'
     where not exists (
@@ -2232,25 +2779,7 @@ begin
     perform app.notify(r.user_id, format(
       '🎄 До Нового года %s, а ваш вишлист в «%s» пока пустой. Добавьте пару желаний — друзьям будет из чего выбрать',
       app.days_text(v_days), r.name
-    ));
-    v_sent := v_sent + 1;
-  end loop;
-
-  -- участник незакрытого сбора
-  for r in
-    select p.giver_id, u.first_name, ro.name
-    from app.pledges p
-    join app.users u on u.id = p.recipient_id
-    join app.rooms ro on ro.id = p.room_id and ro.occasion = 'new_year'
-    where not exists (
-      select 1 from app.pool_purchases pp
-      where pp.room_id = p.room_id and pp.recipient_id = p.recipient_id and pp.status = 'bought'
-    )
-  loop
-    perform app.notify(r.giver_id, format(
-      '⏰ До Нового года %s. Сбор на подарок (кому: %s, «%s») ещё не закрыт — договоритесь, кто покупает',
-      app.days_text(v_days), r.first_name, r.name
-    ));
+    ), app.room_link(r.room_id));
     v_sent := v_sent + 1;
   end loop;
 

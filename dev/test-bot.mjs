@@ -33,7 +33,7 @@ const prepare = (env, userId, friendId = 1001) =>
 
 before(async () => {
   db = await createDb();
-  ({ rooms: { friends } } = await seedDemo(db));
+  ({ rooms: { friends } } = await seedDemo(db, { keepToday: true }));
   // Макс тоже скидывается Алисе: в сборе Миша, Катя и Макс
   await callRpc(db, 'wl_join_room', { p_init_data: as(1005), p_invite_code: DEMO_INVITE });
   await callRpc(db, 'wl_set_pledge', { p_init_data: as(1005), p_room_id: friends.id, p_friend_id: 1001, p_amount: 1800000 });

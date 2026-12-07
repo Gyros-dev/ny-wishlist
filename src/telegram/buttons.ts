@@ -17,9 +17,21 @@ interface Entry<T> {
   value: T | null;
 }
 
-function createStack<T>(apply: (top: T | null) => void) {
+function createStack<T>(applyNow: (top: T | null) => void) {
   const entries: Entry<T>[] = [];
   let seq = 0;
+  // Несколько обновлений подряд (шторка закрывается, экран под ней
+  // перерисовывается) склеиваем в одно: на Android быстрые «спрятать —
+  // показать» иногда оставляют кнопку спрятанной.
+  let scheduled = false;
+  const apply = () => {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      applyNow(top());
+    });
+  };
   const top = () => {
     let best: Entry<T> | null = null;
     for (const e of entries) {
@@ -38,12 +50,12 @@ function createStack<T>(apply: (top: T | null) => void) {
     update(entry: Entry<T>, value: T | null, active: boolean) {
       entry.value = value;
       entry.active = active;
-      apply(top());
+      apply();
     },
     remove(entry: Entry<T>) {
       const i = entries.indexOf(entry);
       if (i >= 0) entries.splice(i, 1);
-      apply(top());
+      apply();
     },
   };
 }
@@ -59,6 +71,7 @@ interface MainButtonState {
 }
 
 const mainStack = createStack<MainButtonState>((top) => {
+  lastMain = top;
   const mb = tg?.MainButton;
   if (!mb) return;
   try {
@@ -80,6 +93,47 @@ const mainStack = createStack<MainButtonState>((top) => {
   }
 });
 
+let lastMain: MainButtonState | null = null;
+
+/**
+ * Telegram на Android прячет нижнюю кнопку, пока открыта клавиатура, и не
+ * всегда возвращает её. Библиотека Telegram не шлёт повторно те же параметры,
+ * поэтому, когда экран устоялся (клавиатура закрылась) или приложение снова
+ * видно, отправляем состояние кнопки клиенту заново, в обход этой проверки.
+ */
+function reassertMainButton() {
+  const mb = tg?.MainButton as
+    | (NonNullable<typeof tg>['MainButton'] & { color?: string; textColor?: string; isProgressVisible?: boolean })
+    | undefined;
+  if (!mb || !lastMain) return;
+  const webView = (window as unknown as { Telegram?: { WebView?: { postEvent?: (type: string, cb: unknown, data: unknown) => void } } })
+    .Telegram?.WebView;
+  const params = {
+    is_visible: true,
+    is_active: !lastMain.disabled,
+    is_progress_visible: lastMain.loading,
+    text: lastMain.text,
+    color: mb.color,
+    text_color: mb.textColor,
+    has_shine_effect: lastMain.shine,
+  };
+  try {
+    if (webView?.postEvent) webView.postEvent('web_app_setup_main_button', false, params);
+    else {
+      mb.hide();
+      mb.show();
+    }
+  } catch {
+    // старый клиент
+  }
+}
+
+let reassertTimer = 0;
+function scheduleReassert() {
+  window.clearTimeout(reassertTimer);
+  reassertTimer = window.setTimeout(reassertMainButton, 120);
+}
+
 let mainClickBound = false;
 function bindMainClick() {
   if (mainClickBound || !tg?.MainButton) return;
@@ -87,6 +141,14 @@ function bindMainClick() {
   tg.MainButton.onClick(() => {
     const top = mainStack.top();
     if (top && !top.loading && !top.disabled) top.onClick();
+  });
+  const events = tg as unknown as { onEvent?: (name: string, fn: (e?: { isStateStable?: boolean }) => void) => void };
+  events.onEvent?.('viewportChanged', (e) => {
+    if (e?.isStateStable !== false) scheduleReassert();
+  });
+  events.onEvent?.('activated', scheduleReassert);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') scheduleReassert();
   });
 }
 

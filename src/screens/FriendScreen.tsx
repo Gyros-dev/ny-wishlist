@@ -1,8 +1,8 @@
 import { motion, useIsPresent } from 'framer-motion';
 import { Check, ExternalLink, Loader2, Lock, MessageCircle, Plus } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, errorMessage, prepareChat } from '../api/client';
-import type { FriendGift, FriendPayload, Member, Occasion, Supporter } from '../api/types';
+import type { FriendGift, FriendPayload, Member, Occasion, PoolBrief, PoolStage, Supporter } from '../api/types';
 import { AmountInput } from '../components/AmountInput';
 import { Avatar } from '../components/Avatar';
 import { Confetti } from '../components/Confetti';
@@ -26,15 +26,17 @@ import {
   supportsRequestChat,
 } from '../telegram/webapp';
 import { daysUntilBirthday, formatBirthday, inDaysText, parseBirthday } from '../utils/birthday';
-import { copyText, startGroupLink } from '../utils/share';
+import { appLink, copyText, poolLinkParam, shareToTelegram, startGroupLink } from '../utils/share';
 import {
   currencySymbol,
+  formatDate,
   formatMoney,
   formatShort,
   fullName,
   linkHost,
   plural,
   pluralize,
+  todayIso,
   quickAmounts,
 } from '../utils/format';
 
@@ -221,9 +223,16 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
     }
   };
 
-  const purchase = async (action: 'take' | 'release' | 'bought' | 'reopen') => {
+  const purchase = async (action: 'take' | 'take_money' | 'release' | 'bought' | 'reopen') => {
     if (purchaseBusy) return;
     if (action === 'bought' && !(await confirmAction('Отметить, что подарок куплен? Сбор закроется — взносы и голоса больше не поменять.'))) return;
+    if (
+      action === 'take_money' &&
+      !(await confirmAction(
+        'Подарить деньгами? Вы соберёте взносы участников и передадите их — каждый переведёт вам свой взнос целиком.',
+      ))
+    )
+      return;
     setPurchaseBusy(true);
     const s = ++seq.current;
     try {
@@ -232,6 +241,7 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
       hapticNotification('success');
       const messages = {
         take: 'Покупка за вами — остальные участники видят, кому переводить',
+        take_money: 'Дарим деньгами — участники видят, сколько перевести вам',
         release: 'Вы больше не покупаете — покупку может взять кто-то другой',
         bought: '🎉 Подарок куплен — сбор закрыт',
         reopen: 'Сбор снова открыт',
@@ -243,6 +253,50 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
     } finally {
       setPurchaseBusy(false);
     }
+  };
+
+  const setOrganizer = async (userId: number) => {
+    if (purchaseBusy) return;
+    setPurchaseBusy(true);
+    const s = ++seq.current;
+    try {
+      apply(s, await api.setOrganizer(roomId, friendId, userId));
+      hapticNotification('success');
+      toast('Роль передана — бот будет подсказывать новому ответственному', 'success');
+    } catch (err) {
+      if (!handleError(err)) toast(errorMessage(err), 'error');
+    } finally {
+      setPurchaseBusy(false);
+    }
+  };
+
+  const nudge = async () => {
+    if (purchaseBusy) return;
+    setPurchaseBusy(true);
+    const s = ++seq.current;
+    try {
+      apply(s, await api.nudgeRecipient(roomId, friendId));
+      hapticNotification('success');
+      toast('Попросили — анонимно и без подробностей о сборе', 'success');
+    } catch (err) {
+      if (!handleError(err)) toast(errorMessage(err), 'error');
+    } finally {
+      setPurchaseBusy(false);
+    }
+  };
+
+  const sharePool = () => {
+    const link = appLink(poolLinkParam(roomId, friendId));
+    if (!link) {
+      toast('Чтобы делиться ссылкой, задайте VITE_BOT_USERNAME', 'error');
+      return;
+    }
+    shareToTelegram(link, `Скидываемся на подарок: ${data?.friend.first_name ?? ''} 🎁 Присоединяйся`);
+  };
+
+  const scrollToWishlist = () => {
+    hapticSelection();
+    document.querySelector('[data-wishlist-section]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const transfer = async (done: boolean) => {
@@ -336,6 +390,9 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
     }
   };
 
+  const stage = data?.stage ?? null;
+  const planB = !!stage && stage.stage === 'collecting' && !!stage.collect_until && todayIso() > stage.collect_until;
+
   let mainButton = null;
   if (data && changed && !closed) {
     if (draft > 0) {
@@ -347,6 +404,20 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
       };
     } else if (saved > 0) {
       mainButton = { text: 'Выйти из сбора', onClick: () => void leave(), loading: saving };
+    }
+  } else if (data && stage && isSupporter) {
+    // одна главная кнопка — следующий шаг сбора
+    const p = data.purchase;
+    if (p?.status === 'buying' && p.is_me) {
+      mainButton = { text: '✅ Куплено', onClick: () => void purchase('bought'), loading: purchaseBusy, shine: true };
+    } else if (p?.status === 'buying' && !p.transferred && p.my_share !== null) {
+      mainButton = { text: '💸 Я перевёл(а) свою часть', onClick: () => void transfer(true), loading: purchaseBusy, shine: true };
+    } else if (!p && stage.stage === 'buying') {
+      mainButton = { text: '🛍 Я куплю', onClick: () => void purchase('take'), loading: purchaseBusy, shine: true };
+    } else if (stage.stage === 'choosing' && !stage.i_voted) {
+      mainButton = { text: 'Выбрать подарки', onClick: scrollToWishlist, shine: true };
+    } else if ((stage.stage === 'collecting' && !planB) || stage.stage === 'choosing') {
+      mainButton = { text: 'Позвать в сбор', onClick: sharePool };
     }
   }
   useMainButton(Layer.friend, mainButton, isPresent);
@@ -404,6 +475,17 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
           )
         ) : (
           <>
+            {stage && gifts.length > 0 && (
+              <StageBar
+                stage={stage}
+                purchase={data.purchase}
+                isSupporter={isSupporter}
+                nextTitle={nextGift?.title ?? null}
+                nextMissing={nextMissing}
+                planB={planB}
+              />
+            )}
+
             {/* На что хватает */}
             {allGifts.length > 0 && (
               <div className="rounded-[18px] bg-card p-4" data-summary>
@@ -505,6 +587,13 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
               <p className="mt-0.5 text-[13px] leading-snug text-hint">
                 Вашу сумму не увидит никто — ни {friend?.first_name ?? 'владелец вишлиста'}, ни другие участники
               </p>
+              <p className="mt-2 flex gap-1.5 rounded-[10px] bg-accent/8 px-2.5 py-2 text-[13px] leading-snug" data-money-note>
+                <span>💡</span>
+                <span>
+                  Сейчас ничего не переводится — это обещание. Когда решите, что покупать, вы переведёте свою часть тому,
+                  кто купит
+                </span>
+              </p>
               <div className="mt-3 flex items-center rounded-[14px] bg-fill px-4 focus-within:ring-2 focus-within:ring-accent">
                 <AmountInput
                   id="pledge"
@@ -569,15 +658,32 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
                 chat={data.pool_chat}
                 busy={chatBusy}
                 creating={creatingChat}
+                organizerIsMe={!!stage?.organizer_is_me}
                 onSaveChat={savePoolChat}
                 onCreateChat={() => void createChat()}
+                onSetOrganizer={(id) => void setOrganizer(id)}
               />
             )}
 
-            {isSupporter && (data.purchase || picked.length > 0) && (
+            {isSupporter && planB && !data.purchase && stage && (
+              <PlanB
+                nextTitle={nextGift?.title ?? null}
+                topUp={nextTopUp}
+                nudgedAt={stage.nudged_at}
+                busy={purchaseBusy}
+                onTopUp={() => {
+                  onDraft(nextTopUp);
+                  document.getElementById('pledge')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }}
+                onMoney={() => void purchase('take_money')}
+                onNudge={() => void nudge()}
+              />
+            )}
+
+            {isSupporter && (data.purchase || picked.length > 0 || stage?.stage === 'buying') && (
               <PurchaseCard
                 purchase={data.purchase}
-                pickedText={pickedText}
+                pickedText={stage?.final_gifts?.length ? stage.final_gifts.map((g) => `${g.emoji} ${g.title}`).join(' + ') : pickedText}
                 pledge={saved}
                 busy={purchaseBusy}
                 onAction={(action) => void purchase(action)}
@@ -586,7 +692,7 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
             )}
 
             {/* Подарки */}
-            <section>
+            <section data-wishlist-section className="scroll-mt-3">
               <div className="mb-2 flex items-end justify-between px-1">
                 <h2 className="text-[13px] font-semibold tracking-wide text-section uppercase">Вишлист</h2>
                 <span className="text-[13px] text-hint">по цене</span>
@@ -610,16 +716,6 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
                   {extrasHint}
                 </div>
               ) : null}
-              {!isSupporter && !closed && gifts.length > 0 && (
-                <div className="mb-3 rounded-[16px] bg-accent/10 px-4 py-3" data-how-to>
-                  <div className="text-[14px] font-semibold text-accent">Как скинуться вместе</div>
-                  <ol className="mt-1.5 space-y-1 text-[13px] leading-snug">
-                    <li>1. Впишите выше, сколько готовы потратить</li>
-                    <li>2. Голосуйте за подарки — можно за несколько</li>
-                    <li>3. Договоритесь в чате сбора, кто покупает</li>
-                  </ol>
-                </div>
-              )}
 
               <div className="space-y-3">
                 {gifts.flatMap((g, i) => {
@@ -629,7 +725,7 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
                       gift={g}
                       view={views[i]}
                       fundedByDraft={changed && views[i].funded && !g.funded}
-                      canVote={isSupporter && !closed}
+                      canVote={isSupporter && !closed && !!stage?.votes_open}
                       showExtra={!purchaseTaken}
                       busy={busyId === g.id}
                       disabled={busyId !== null}
@@ -742,8 +838,9 @@ function GiftCard({
       <div className="flex gap-3">
         <GiftThumb gift={gift} size={60} radius={14} onOpen={onOpenPhoto} />
         <div className="min-w-0 flex-1">
-          <div className="flex items-start justify-between gap-2">
-            <div className="text-[16px] leading-snug font-semibold">{gift.title}</div>
+          {/* метка уходит на свою строку, если рядом с названием нет места (узкие экраны) */}
+          <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+            <div className="min-w-0 text-[16px] leading-snug font-semibold [overflow-wrap:anywhere]">{gift.title}</div>
             {gift.picked ? (
               <span className="shrink-0 rounded-full bg-gold px-2 py-0.5 text-[12px] font-bold text-[#3b2600]" data-picked>
                 ✓ В покупке
@@ -884,7 +981,12 @@ function PurchaseCard({
   onAction: (action: 'take' | 'release' | 'bought' | 'reopen') => void;
   onTransfer: (done: boolean) => void;
 }) {
-  const gifts = purchase ? purchase.gifts.map((g) => `${g.emoji} ${g.title}`).join(' + ') : pickedText;
+  const money = purchase?.kind === 'money';
+  const gifts = money
+    ? '💌 Деньгами'
+    : purchase
+      ? purchase.gifts.map((g) => `${g.emoji} ${g.title}`).join(' + ')
+      : pickedText;
   const buyer = purchase?.buyer;
   const spinner = busy ? <Loader2 size={16} className="animate-spin" /> : null;
   const share = purchase?.my_share ?? null;
@@ -896,7 +998,7 @@ function PurchaseCard({
         <span className="text-[14px]">Ваша часть</span>
         <b className="tabular text-[19px]">{formatMoney(share)}</b>
       </div>
-      {share < pledge && (
+      {share < pledge && purchase.cost !== null && (
         <p className="mt-0.5 text-[12px] leading-snug text-hint">
           Подарки стоят {formatMoney(purchase.cost)} — меньше, чем собрали, поэтому каждый платит пропорционально
           своему взносу
@@ -933,8 +1035,17 @@ function PurchaseCard({
   const buyerTransfers = purchase?.is_me && purchase.transfers && (
     <div className="mt-3" data-transfers>
       <p className="text-[13px] leading-snug text-hint">
-        Подарки стоят {formatMoney(purchase.cost)}, ваша часть — {formatMoney(share ?? 0)}. Остальное переведут
-        участники: сколько — каждый видит сам
+        {money ? (
+          <>
+            Дарим деньгами: всего {formatMoney(purchase.cost ?? 0)}, ваша часть — {formatMoney(share ?? 0)}. Остальное
+            переведут участники — передайте деньги или купите сертификат
+          </>
+        ) : (
+          <>
+            Подарки стоят {formatMoney(purchase.cost ?? 0)}, ваша часть — {formatMoney(share ?? 0)}. Остальное
+            переведут участники: сколько — каждый видит сам
+          </>
+        )}
       </p>
       {purchase.transfers.length > 0 && (
         <div className="mt-2 overflow-hidden rounded-[14px] bg-fill">
@@ -1052,6 +1163,185 @@ function PurchaseCard({
   );
 }
 
+// короткие названия — помещаются даже на экране шириной 320 px
+const STAGES: { key: PoolStage; title: string }[] = [
+  { key: 'collecting', title: 'Сбор' },
+  { key: 'choosing', title: 'Выбор' },
+  { key: 'buying', title: 'Покупка' },
+  { key: 'gifted', title: 'Подарено' },
+];
+
+const until = (date: string | null, prefix: string) => (date ? ` · ${prefix} ${formatDate(date)}` : '');
+
+/** Где сейчас сбор и что делать: «Выберите подарки · до 23 декабря» */
+function stageCopy(
+  s: PoolBrief,
+  purchase: FriendPayload['purchase'],
+  isSupporter: boolean,
+  nextTitle: string | null,
+  nextMissing: number,
+  planB: boolean,
+): { status: string; hint: string | null } {
+  const finalText = (s.final_gifts ?? []).map((g) => `${g.emoji} ${g.title}`).join(' + ');
+  switch (s.stage) {
+    case 'gifted':
+      return { status: '🎉 Подарок куплен', hint: 'Сбор закрыт — спасибо всем, кто скинулся' };
+    case 'buying':
+      if (purchase) {
+        if (!isSupporter) return { status: 'Подарок уже покупают', hint: null };
+        const what = purchase.kind === 'money' ? 'деньги' : 'подарок';
+        if (purchase.is_me) {
+          return { status: `Вы покупаете ${what}`, hint: `Отметьте «Куплено», когда купите${until(s.buy_until, 'до')}` };
+        }
+        return {
+          status: `Покупает ${purchase.buyer?.first_name ?? 'участник сбора'}`,
+          hint: purchase.transferred
+            ? 'Вы перевели свою часть ✓'
+            : `Переведите свою часть: ${formatMoney(purchase.my_share ?? 0)}`,
+        };
+      }
+      if (!isSupporter) return { status: 'Участники решают, кто покупает', hint: null };
+      return {
+        status: 'Пора решить, кто покупает',
+        hint: `Покупаем: ${finalText}${s.organizer_is_me ? ' · вы отвечаете за сбор' : ''}${until(s.buy_until, 'купить до')}`,
+      };
+    case 'choosing': {
+      const votes = s.voted_count !== null ? ` · проголосовали ${s.voted_count} из ${s.supporter_count}` : '';
+      if (!isSupporter) {
+        return {
+          status: 'Участники выбирают подарки',
+          hint: `Скиньтесь — и тоже сможете голосовать${until(s.vote_until, 'до')}`,
+        };
+      }
+      return s.i_voted
+        ? { status: 'Вы проголосовали — ждём остальных', hint: `Голосование${until(s.vote_until, 'до').replace(' · ', ' ')}${votes}` }
+        : {
+            status: 'Выберите подарки',
+            hint: `Голосуйте за то, что нравится, — можно за несколько${votes}${until(s.vote_until, 'до')}`,
+          };
+    }
+    default:
+      if (planB) return { status: 'Сбор пока не набрался', hint: 'Ни на один подарок не хватает — ниже есть варианты' };
+      return {
+        status: 'Идёт сбор',
+        hint: `${isSupporter && nextTitle ? `До «${nextTitle}» не хватает ${formatMoney(nextMissing)}` : 'Впишите ниже, сколько готовы потратить'}${until(s.collect_until, 'сбор до')}`,
+      };
+  }
+}
+
+/** Скидываемся → Выбираем → Покупаем → Подарено: где сейчас сбор и что делать дальше */
+function StageBar({
+  stage,
+  purchase,
+  isSupporter,
+  nextTitle,
+  nextMissing,
+  planB,
+}: {
+  stage: PoolBrief;
+  purchase: FriendPayload['purchase'];
+  isSupporter: boolean;
+  nextTitle: string | null;
+  nextMissing: number;
+  planB: boolean;
+}) {
+  const index = STAGES.findIndex((s) => s.key === stage.stage);
+  const { status, hint } = stageCopy(stage, purchase, isSupporter, nextTitle, nextMissing, planB);
+  return (
+    <div className="rounded-[18px] bg-card p-4" data-stage={stage.stage} data-tour="stage">
+      <div className="relative grid grid-cols-4">
+        <span className="absolute top-[13px] right-[12.5%] left-[12.5%] h-[3px] rounded-full bg-fill" />
+        <motion.span
+          className="absolute top-[13px] left-[12.5%] h-[3px] rounded-full bg-success"
+          initial={false}
+          animate={{ width: `${(index / 3) * 75}%` }}
+        />
+        {STAGES.map((s, i) => (
+          <Fragment key={s.key}>
+            <div className="relative flex flex-col items-center gap-1">
+              <span
+                className={`flex h-[29px] w-[29px] items-center justify-center rounded-full text-[13px] font-bold ${
+                  i < index
+                    ? 'bg-success text-white'
+                    : i === index
+                      ? 'bg-accent text-accent-text ring-4 ring-accent/20'
+                      : 'bg-fill text-hint'
+                }`}
+              >
+                {i < index ? <Check size={15} strokeWidth={3} /> : i + 1}
+              </span>
+              <span className={`text-[11px] leading-tight ${i === index ? 'font-semibold' : 'text-hint'}`}>{s.title}</span>
+            </div>
+          </Fragment>
+        ))}
+      </div>
+      <div className="mt-3 text-[17px] leading-snug font-semibold" data-stage-status>
+        {status}
+      </div>
+      {hint && <div className="mt-0.5 text-[14px] leading-snug text-hint">{hint}</div>}
+    </div>
+  );
+}
+
+/** Сбор не набрался к сроку: докинуть, подарить деньгами или попросить подарки подешевле */
+function PlanB({
+  nextTitle,
+  topUp,
+  nudgedAt,
+  busy,
+  onTopUp,
+  onMoney,
+  onNudge,
+}: {
+  nextTitle: string | null;
+  topUp: number;
+  nudgedAt: string | null;
+  busy: boolean;
+  onTopUp: () => void;
+  onMoney: () => void;
+  onNudge: () => void;
+}) {
+  const [now] = useState(() => Date.now());
+  const nudgedRecently = !!nudgedAt && now - new Date(nudgedAt).getTime() < 7 * 86_400_000;
+  const row = 'flex w-full items-center gap-3 rounded-[14px] bg-fill px-3 py-2.5 text-left transition active:scale-[0.99] disabled:opacity-60';
+  return (
+    <div className="rounded-[18px] bg-card p-4" data-plan-b>
+      <div className="text-[16px] font-semibold">Что можно сделать</div>
+      <div className="mt-3 space-y-2">
+        {nextTitle && topUp > 0 && (
+          <button onClick={onTopUp} disabled={busy} className={row} data-plan-topup>
+            <span className="text-[22px]">💰</span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[15px] font-medium">Докинуть до «{nextTitle}»</span>
+              <span className="block text-[13px] text-hint">Ваш взнос станет {formatMoney(topUp)}</span>
+            </span>
+          </button>
+        )}
+        <button onClick={onMoney} disabled={busy} className={row} data-plan-money>
+          <span className="text-[22px]">💌</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] font-medium">Подарить деньгами</span>
+            <span className="block text-[13px] leading-snug text-hint">
+              Вы соберёте взносы и передадите их — или купите сертификат
+            </span>
+          </span>
+        </button>
+        <button onClick={onNudge} disabled={busy || nudgedRecently} className={row} data-plan-nudge>
+          <span className="text-[22px]">🎁</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] font-medium">
+              {nudgedRecently ? '✓ Попросили добавить подарки подешевле' : 'Попросить добавить подарки подешевле'}
+            </span>
+            <span className="block text-[13px] leading-snug text-hint">
+              Бот напишет анонимно и без подробностей о сборе
+            </span>
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Дата рождения друга в шапке: «🎂 26 октября · через 5 дней» */
 function FriendBirthday({ birthday }: { birthday: string | null }) {
   const b = parseBirthday(birthday);
@@ -1134,16 +1424,22 @@ function PoolTeam({
   chat,
   busy,
   creating,
+  organizerIsMe,
   onSaveChat,
   onCreateChat,
+  onSetOrganizer,
 }: {
   supporters: Supporter[];
   chat: FriendPayload['pool_chat'];
   busy: boolean;
   creating: boolean;
+  organizerIsMe: boolean;
   onSaveChat: (link: string) => Promise<boolean>;
   onCreateChat: () => void;
+  onSetOrganizer: (userId: number) => void;
 }) {
+  // ответственный выбирает, кому передать роль
+  const [handover, setHandover] = useState(false);
   // «Изменить» относится к конкретной ссылке: как только чат сменился
   // (бот привязал новый), карточка сама возвращается к кнопке «Открыть»
   const [editingLink, setEditingLink] = useState<string | null>(null);
@@ -1189,13 +1485,21 @@ function PoolTeam({
       <div className="mt-2.5 -mx-2">
         {supporters.map((s) => {
           const canWrite = !s.is_me && !!s.username;
+          const pick = handover && !s.is_me;
           return (
             <button
               key={s.id}
-              onClick={() => canWrite && openTelegramLink(`https://t.me/${s.username}`)}
-              disabled={!canWrite}
+              onClick={async () => {
+                if (pick) {
+                  if (await confirmAction(`Передать роль ответственного: ${s.first_name}?`)) {
+                    setHandover(false);
+                    onSetOrganizer(s.id);
+                  }
+                } else if (canWrite) openTelegramLink(`https://t.me/${s.username}`);
+              }}
+              disabled={!canWrite && !pick}
               data-supporter={s.first_name}
-              className={`flex w-full items-center gap-3 rounded-[12px] px-2 py-1.5 text-left ${canWrite ? 'active:bg-fill' : ''}`}
+              className={`flex w-full items-center gap-3 rounded-[12px] px-2 py-1.5 text-left ${canWrite || pick ? 'active:bg-fill' : ''}`}
             >
               <Avatar user={s} size={36} />
               <span className="min-w-0 flex-1">
@@ -1204,14 +1508,36 @@ function PoolTeam({
                   {s.is_me ? <span className="text-hint"> · вы</span> : null}
                 </span>
                 <span className="block truncate text-[13px] text-hint">
+                  {s.is_organizer && <span className="font-semibold text-gold">⭐ отвечает за сбор · </span>}
                   {s.username ? `@${s.username}` : 'без username в Telegram'}
                 </span>
               </span>
-              {canWrite && <span className="shrink-0 text-[13px] font-semibold text-link">Написать</span>}
+              {pick ? (
+                <span className="shrink-0 text-[13px] font-semibold text-link">Выбрать</span>
+              ) : (
+                canWrite && <span className="shrink-0 text-[13px] font-semibold text-link">Написать</span>
+              )}
             </button>
           );
         })}
       </div>
+
+      {organizerIsMe && (
+        <div className="mt-2 flex items-start gap-2 rounded-[12px] bg-gold/15 px-3 py-2 text-[13px] leading-snug" data-organizer>
+          <span>⭐</span>
+          <span className="min-w-0 flex-1">
+            Вы отвечаете за сбор: бот подскажет, когда пора решить, кто покупает
+            {supporters.length > 1 && (
+              <>
+                {' · '}
+                <button onClick={() => setHandover((v) => !v)} className="font-semibold text-link">
+                  {handover ? 'Отмена' : 'Передать роль'}
+                </button>
+              </>
+            )}
+          </span>
+        </div>
+      )}
 
       <div className="mt-3 border-t border-separator pt-3">
         {!showSetup && chat ? (

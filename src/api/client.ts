@@ -125,8 +125,20 @@ export const api = {
     rpc<FriendPayload>('wl_vote', { p_room_id: roomId, p_friend_id: friendId, p_gift_id: giftId, p_on: on }),
 
   /** take — «Я покупаю», release — отказаться, bought — «Куплено», reopen — вернуть */
-  poolPurchase: (roomId: string, friendId: number, action: 'take' | 'release' | 'bought' | 'reopen') =>
+  /** take — купить выбранное, take_money — подарить деньгами */
+  poolPurchase: (roomId: string, friendId: number, action: 'take' | 'take_money' | 'release' | 'bought' | 'reopen') =>
     rpc<FriendPayload>('wl_pool_purchase', { p_room_id: roomId, p_friend_id: friendId, p_action: action }),
+
+  /** передать роль ответственного за сбор другому участнику */
+  setOrganizer: (roomId: string, friendId: number, userId: number) =>
+    rpc<FriendPayload>('wl_set_organizer', { p_room_id: roomId, p_friend_id: friendId, p_user_id: userId }),
+
+  /** анонимно попросить добавить подарки подешевле */
+  nudgeRecipient: (roomId: string, friendId: number) =>
+    rpc<FriendPayload>('wl_nudge_recipient', { p_room_id: roomId, p_friend_id: friendId }),
+
+  /** «спасибо» всем, кто дарил; false — отправить некому */
+  sayThanks: (roomId: string, text: string) => rpc<boolean>('wl_say_thanks', { p_room_id: roomId, p_text: text }),
 
   /** Тайный Санта: open (с бюджетом) | join | leave | draw | cancel */
   /** «я перевёл свою часть покупателю» или снять отметку */

@@ -22,7 +22,7 @@ async function rejects(promise, { code, message }) {
 
 before(async () => {
   db = await createDb();
-  ({ gifts, rooms: { friends, work } } = await seedDemo(db));
+  ({ gifts, rooms: { friends, work } } = await seedDemo(db, { keepToday: true }));
 });
 
 describe('Telegram initData', () => {
@@ -180,7 +180,9 @@ describe('компании', () => {
 describe('приватность', () => {
   test('не участник сбора не видит ни сумм, ни участников, ни чата', async () => {
     const res = await rpc('wl_friend', { p_init_data: as(1003), p_room_id: friends.id, p_friend_id: 1001 });
-    assert.deepEqual(Object.keys(res).sort(), ['decided', 'friend', 'gifts', 'my_pledge', 'pool_chat', 'purchase', 'supporters']);
+    assert.deepEqual(Object.keys(res).sort(), ['decided', 'friend', 'gifts', 'my_pledge', 'pool_chat', 'purchase', 'stage', 'supporters']);
+    assert.equal(res.stage.i_support, false);
+    assert.deepEqual([res.stage.final_gifts, res.stage.voted_count, res.stage.supporter_count], [null, null, null], 'подробности сбора — только участникам');
     assert.equal(res.supporters, null);
     assert.equal(res.purchase, null);
     assert.equal(res.pool_chat, null);
@@ -687,15 +689,16 @@ describe('уведомления бота', () => {
     assert.equal(rows[0].n, 0);
   });
 
-  test('напоминания: за 7 дней — пустым вишлистам и незакрытым сборам', async () => {
+  test('напоминания: за 7 дней — пустым вишлистам, с кнопкой «Открыть» в компанию', async () => {
     await clear();
     assert.equal(await (await db.query("select app.daily_reminders('2026-12-20') as n")).rows[0].n, 0, '12 дней — не день напоминаний');
     const n = (await db.query("select app.daily_reminders('2026-12-25') as n")).rows[0].n;
     assert.ok(n > 0);
-    // у Макса пустой вишлист в «Друзьях», Катя — в незакрытом сборе для Алисы
-    assert.ok((await last(1005, 10)).some((t) => /7 дней.*пока пустой/.test(t)));
-    assert.ok((await last(1004, 10)).some((t) => /7 дней.*кому: Алиса.*не закрыт/.test(t)));
-    assert.ok(!(await last(1004, 10)).some((t) => /кому: Гость/.test(t)), 'закрытый сбор не напоминаем');
+    // у Макса пустой вишлист в «Друзьях»
+    const { rows } = await db.query("select text, open from app.notifications where user_id = 1005 and text like '%пока пустой%'");
+    assert.match(rows[0].text, /7 дней.*пока пустой/);
+    assert.equal(rows[0].open, 'h' + friends.id.replaceAll('-', ''));
+    assert.ok(!(await last(1004, 10)).some((t) => /не закрыт/.test(t)), 'участникам сбора — напоминания по этапам, а не общие');
   });
 });
 
@@ -961,5 +964,132 @@ describe('сколько переводить покупателю', () => {
     assert.ok(mine.every((g) => g.received), 'сумка куплена сбором, шарф забронирован — оба подарены');
     const { rows } = await db.query('select text from app.notifications where user_id = 1003');
     assert.match(rows[0].text, /С Новым годом! В «Переводы» отметили подаренным: .*Шарф.*Сумка/);
+  });
+});
+
+describe('этапы сбора, ответственный, сроки', () => {
+  let room;
+  const gifts = {};
+  const setToday = (date) => db.query("update app.settings set value = $1 where key = 'today'", [date]);
+  const friend = (me, id) => rpc('wl_friend', { p_init_data: as(me), p_room_id: room.id, p_friend_id: id });
+  const pledge = (me, id, amount) => rpc('wl_set_pledge', { p_init_data: as(me), p_room_id: room.id, p_friend_id: id, p_amount: amount });
+  const vote = (me, id, title) =>
+    rpc('wl_vote', { p_init_data: as(me), p_room_id: room.id, p_friend_id: id, p_gift_id: gifts[title].id, p_on: true });
+  const addGift = async (owner, title, price) => {
+    gifts[title] = await rpc('wl_save_gift', {
+      p_init_data: as(owner), p_room_id: room.id, p_gift_id: null, p_title: title, p_price: price, p_emoji: null, p_link: null,
+    });
+  };
+  const notes = async (userId) =>
+    (await db.query('select text, open from app.notifications where user_id = $1 order by id', [userId])).rows;
+
+  before(async () => {
+    await setToday('2026-12-05');
+    room = await rpc('wl_create_room', { p_init_data: as(1006), p_name: 'Этапы', p_currency: 'RUB', p_occasion: 'new_year' });
+    for (const id of [1005, 1007, 1008]) await rpc('wl_join_room', { p_init_data: as(id), p_invite_code: room.invite_code });
+    await addGift(1006, 'Кружка', 500);
+    await addGift(1006, 'Лампа', 2000);
+  });
+
+  test('сроки от праздника и этапы: сбор → выбор → покупка', async () => {
+    let s = (await friend(1007, 1006)).stage;
+    assert.deepEqual(
+      [s.stage, s.holiday, s.collect_until, s.vote_until, s.buy_until, s.votes_open],
+      ['collecting', '2027-01-01', '2026-12-20', '2026-12-23', '2026-12-28', true],
+    );
+    await pledge(1007, 1006, 300);
+    s = (await friend(1007, 1006)).stage;
+    assert.equal(s.stage, 'collecting', '300 < 500 — пока ни на что не хватает');
+    assert.equal(s.organizer_is_me, true, 'первый скинувшийся — ответственный');
+    await pledge(1008, 1006, 400);
+    assert.equal((await friend(1008, 1006)).stage.stage, 'choosing');
+    await vote(1007, 1006, 'Кружка');
+    s = (await friend(1007, 1006)).stage;
+    assert.deepEqual([s.stage, s.i_voted, s.voted_count, s.supporter_count], ['choosing', true, 1, 2]);
+    await vote(1008, 1006, 'Кружка');
+    s = (await friend(1008, 1006)).stage;
+    assert.equal(s.stage, 'buying', 'все проголосовали');
+    assert.deepEqual(s.final_gifts.map((g) => g.title), ['Кружка']);
+    assert.equal(s.organizer_is_me, false);
+    const member = (await rpc('wl_bootstrap', { p_init_data: as(1008), p_room_id: room.id })).members.find((m) => m.id === 1006);
+    assert.equal(member.pool.stage, 'buying');
+  });
+
+  test('ответственный передаёт роль, ему приходит сообщение с кнопкой', async () => {
+    await rejects(rpc('wl_set_organizer', { p_init_data: as(1008), p_room_id: room.id, p_friend_id: 1006, p_user_id: 1008 }), {
+      message: /только ответственный/,
+    });
+    await rejects(rpc('wl_set_organizer', { p_init_data: as(1007), p_room_id: room.id, p_friend_id: 1006, p_user_id: 1005 }), {
+      message: /участник сбора/,
+    });
+    await db.query('delete from app.notifications');
+    const res = await rpc('wl_set_organizer', { p_init_data: as(1007), p_room_id: room.id, p_friend_id: 1006, p_user_id: 1008 });
+    assert.deepEqual(res.supporters.filter((s) => s.is_organizer).map((s) => s.first_name), ['Гость']);
+    const [note] = await notes(1008);
+    assert.match(note.text, /Теперь вы отвечаете за сбор \(кому: Ирина\)/);
+    assert.equal(note.open, `f${room.id.replaceAll('-', '')}_1006`);
+  });
+
+  test('по сроку голосование закрывается, без голосов покупаем то, на что хватает', async () => {
+    await addGift(1007, 'Носки', 300);
+    await addGift(1007, 'Книга', 800);
+    await pledge(1006, 1007, 1000);
+    assert.equal((await friend(1006, 1007)).stage.stage, 'choosing');
+    await setToday('2026-12-24');
+    await rejects(vote(1006, 1007, 'Носки'), { message: /закрыто по сроку/ });
+    const s = (await friend(1006, 1007)).stage;
+    assert.deepEqual([s.stage, s.votes_open], ['buying', false]);
+    assert.deepEqual(s.final_gifts.map((g) => g.title), ['Носки'], 'Носки 300 + Книга 800 > 1000 — только носки');
+    const res = await rpc('wl_pool_purchase', { p_init_data: as(1006), p_room_id: room.id, p_friend_id: 1007, p_action: 'take' });
+    assert.deepEqual(res.purchase.gifts.map((g) => g.title), ['Носки']);
+    await setToday('2026-12-05');
+  });
+
+  test('план Б: подарить деньгами и попросить добавить подарки подешевле', async () => {
+    await addGift(1008, 'Велосипед', 50000);
+    await pledge(1006, 1008, 1000);
+    await pledge(1005, 1008, 500);
+    assert.equal((await friend(1006, 1008)).stage.stage, 'collecting');
+
+    await db.query('delete from app.notifications');
+    await rpc('wl_nudge_recipient', { p_init_data: as(1005), p_room_id: room.id, p_friend_id: 1008 });
+    const [nudge] = await notes(1008);
+    assert.match(nudge.text, /хотят сделать вам подарок.*подешевле/);
+    assert.ok(!/Ирина|Макс|1000|500/.test(nudge.text), 'без подробностей о сборе');
+    await rejects(rpc('wl_nudge_recipient', { p_init_data: as(1006), p_room_id: room.id, p_friend_id: 1008 }), { message: /на этой неделе/ });
+    assert.ok((await friend(1006, 1008)).stage.nudged_at);
+
+    await rpc('wl_pool_purchase', { p_init_data: as(1006), p_room_id: room.id, p_friend_id: 1008, p_action: 'take_money' });
+    const buyer = (await friend(1006, 1008)).purchase;
+    assert.deepEqual([buyer.kind, buyer.cost, buyer.my_share], ['money', 1500, 1000]);
+    const other = (await friend(1005, 1008)).purchase;
+    assert.deepEqual([other.cost, other.my_share], [null, 500], 'сумму сбора видит только тот, кто передаёт деньги');
+    assert.match((await notes(1005)).at(-1).text, /предлагает подарить деньгами/);
+  });
+
+  test('«спасибо» от именинника доходит до участников сбора, не раскрывая их', async () => {
+    await db.query('delete from app.notifications');
+    assert.equal(await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: '  ' }), true);
+    for (const id of [1005, 1006]) assert.match((await notes(id))[0].text, /Гость благодарит за подарок \(«Этапы»\): Спасибо огромное/);
+    assert.equal((await notes(1007)).length, 0, 'кто не скидывался — тому не пишем');
+    assert.equal(await rpc('wl_say_thanks', { p_init_data: as(1005), p_room_id: room.id, p_text: 'ура' }), false, 'Максу никто не дарил');
+    await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'ещё раз' });
+    await rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'и ещё' });
+    await rejects(rpc('wl_say_thanks', { p_init_data: as(1008), p_room_id: room.id, p_text: 'хватит' }), { message: /завтра/ });
+  });
+
+  test('напоминания по этапам: ответственному и остальным — свои', async () => {
+    // у Ирины: все проголосовали за кружку, покупку никто не взял; ответственный — Гость
+    await db.query('delete from app.notifications');
+    await db.query("select app.daily_reminders('2026-12-24')"); // за 8 дней
+    const guest = (await notes(1008)).find((n) => /кому: Ирина/.test(n.text));
+    assert.match(guest.text, /Вы отвечаете за сбор — возьмите покупку/);
+    assert.equal(guest.open, `f${room.id.replaceAll('-', '')}_1006`);
+    const petr = (await notes(1007)).find((n) => /кому: Ирина/.test(n.text));
+    assert.match(petr.text, /Кто купит\?/);
+    // у Петра покупку взяли, Ирина покупает: за 3 дня — отметить «Куплено»
+    await db.query('delete from app.notifications');
+    await db.query("select app.daily_reminders('2026-12-29')");
+    assert.ok((await notes(1006)).some((n) => /Вы покупаете подарок \(кому: Пётр/.test(n.text)));
   });
 });

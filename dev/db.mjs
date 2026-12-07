@@ -102,6 +102,8 @@ export function demoImage(name) {
 
 /** Код приглашения демо-компании — для ссылки в эмуляторе и видео */
 export const DEMO_INVITE = 'nyfriends2027';
+/** «Сегодня» для сида и тестов: до конца сбора и голосования перед Новым годом */
+export const SEED_TODAY = '2026-12-05';
 
 /**
  * Демо-данные: компания «Друзья · Новый год» в донгах, где уже собирают
@@ -112,9 +114,16 @@ export const DEMO_INVITE = 'nyfriends2027';
  * 5 дней, у Петра через 40, у Кати через 100). Без неё дат нет: тестам
  * нужны данные, которые не зависят от сегодняшнего дня.
  */
-export async function seedDemo(db, { birthdaysFrom = null } = {}) {
+export async function seedDemo(db, { birthdaysFrom = null, today = SEED_TODAY, keepToday = false } = {}) {
   const as = (id) => signInitData(PERSONAS[id]);
   const gifts = {};
+  // Сид голосует и скидывается, а голосование закрывается по сроку — поэтому
+  // данные создаются «в начале декабря». keepToday оставляет эту дату и после
+  // сида: тестам нужен результат, не зависящий от сегодняшнего дня.
+  await db.query(
+    `insert into app.settings (key, value) values ('today', $1) on conflict (key) do update set value = excluded.value`,
+    [today],
+  );
 
   const createRoom = async (owner, name, currency, code, occasion = 'new_year') => {
     const room = await callRpc(db, 'wl_create_room', {
@@ -208,5 +217,6 @@ export async function seedDemo(db, { birthdaysFrom = null } = {}) {
   // Катя последней открывала «Друзей»; Макс (1005) придёт по приглашению в демо
   await callRpc(db, 'wl_bootstrap', { p_init_data: as(1004), p_room_id: friends.id });
 
+  if (!keepToday) await db.query(`delete from app.settings where key = 'today'`);
   return { gifts, rooms: { friends, work } };
 }

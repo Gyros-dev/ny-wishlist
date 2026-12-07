@@ -70,6 +70,8 @@ export interface Member extends Person {
   my_pledge: number | null;
   /** покупку взял кто-то другой, а я ещё не отметил «перевёл»: сколько и кому */
   transfer_due: { amount: number; buyer: string } | null;
+  /** сбор на этого участника; null — подарков в сборе нет */
+  pool: PoolBrief | null;
   /** итоговый набор по голосам — что покупаем */
   picked: { id: string; emoji: string; title: string }[];
 }
@@ -125,6 +127,39 @@ export interface FriendGift extends Gift {
 
 export interface Supporter extends User {
   is_me: boolean;
+  /** отвечает за сбор: ему бот подсказывает, когда пора решить, кто покупает */
+  is_organizer: boolean;
+}
+
+/**
+ * Этапы сбора: скидываемся → выбираем → покупаем → подарено. Сроки — от
+ * праздника: сбор до −12 дней, голосование до −9, покупка до −4.
+ */
+export type PoolStage = 'collecting' | 'choosing' | 'buying' | 'gifted';
+
+/** Сбор глазами участника: этап, сроки и что нужно от него */
+export interface PoolBrief {
+  stage: PoolStage;
+  /** 'ГГГГ-ММ-ДД'; null — у дня рождения нет даты */
+  holiday: string | null;
+  collect_until: string | null;
+  vote_until: string | null;
+  buy_until: string | null;
+  /** можно голосовать: срок не прошёл и покупку ещё не взяли */
+  votes_open: boolean;
+  /** все участники сбора проголосовали */
+  decided: boolean;
+  i_support: boolean;
+  i_voted: boolean;
+  organizer_is_me: boolean;
+  buyer_is_me: boolean;
+  /** только участникам сбора */
+  voted_count: number | null;
+  supporter_count: number | null;
+  /** что покупаем: по голосам или, когда голосование закрыто, на что хватает */
+  final_gifts: { id: string; emoji: string; title: string }[] | null;
+  /** когда последний раз просили добавить подарки подешевле */
+  nudged_at: string | null;
 }
 
 export interface FriendPayload {
@@ -137,13 +172,17 @@ export interface FriendPayload {
   /** Telegram-группа участников сбора — только для них */
   pool_chat: { link: string; managed: boolean; set_by: User | null } | null;
   /** кто покупает; имя покупателя — только участникам сбора */
+  /** этап сбора, сроки и что нужно от меня */
+  stage: PoolBrief;
   purchase: {
     status: 'buying' | 'bought';
+    /** gifts — подарки из вишлиста; money — дарим деньгами */
+    kind: 'gifts' | 'money';
     buyer: User | null;
     is_me: boolean;
     gifts: { id: string; emoji: string; title: string }[];
-    /** сколько стоит выбранное */
-    cost: number;
+    /** сколько стоит выбранное; деньгами — всё собранное, и это видит только тот, кто передаёт */
+    cost: number | null;
     /** сколько перевести мне: пропорционально взносу; null — я не в сборе */
     my_share: number | null;
     /** я отметил «перевёл» */

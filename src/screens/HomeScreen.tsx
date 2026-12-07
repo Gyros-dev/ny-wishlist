@@ -11,7 +11,7 @@ import { toast } from '../components/Toast';
 import { Layer, useMainButton } from '../telegram/buttons';
 import { dismissBotMessages, enableBotMessages, onBotMessagesChange, shouldOfferBotMessages } from '../telegram/webapp';
 import { daysUntilBirthday, formatBirthday, inDaysText, parseBirthday } from '../utils/birthday';
-import { currencySymbol, formatMoney, fullName, linkHost, pluralize } from '../utils/format';
+import { currencySymbol, formatDate, formatMoney, fullName, linkHost, pluralize, todayIso } from '../utils/format';
 
 export type HomeTab = 'mine' | 'friends';
 
@@ -30,6 +30,7 @@ interface Props {
   onInvite: () => void;
   onSanta: (action: 'open' | 'join' | 'leave' | 'draw' | 'cancel', budget?: number | null) => Promise<void>;
   onEditBirthday: () => void;
+  onThanks: () => void;
 }
 
 /** Дней до дня рождения; null — дата не указана */
@@ -63,10 +64,12 @@ export function HomeScreen({
   onInvite,
   onSanta,
   onEditBirthday,
+  onThanks,
 }: Props) {
   const { room } = boot;
   const birthdays = room.occasion === 'birthdays';
   const withGifts = boot.members.filter((m) => m.gift_count > 0);
+  const todos = buildTodos(boot.members, birthdays);
 
   useMainButton(
     Layer.home,
@@ -99,11 +102,25 @@ export function HomeScreen({
 
         {tab === 'mine' ? (
           <>
+            {todos.length > 0 && (
+              <button
+                onClick={() => onTab('friends')}
+                data-todo-link
+                className="flex w-full items-center gap-3 rounded-[16px] bg-accent/10 px-4 py-3 text-left transition active:scale-[0.985]"
+              >
+                <span className="text-[20px]">📋</span>
+                <span className="min-w-0 flex-1 text-[15px] font-semibold">
+                  {pluralize(todos.length, ['дело', 'дела', 'дел'])} по сборам друзей
+                </span>
+                <ChevronRight size={18} className="shrink-0 text-accent" />
+              </button>
+            )}
             {birthdays && <MyBirthdayCard birthday={boot.me.birthday ?? null} onEdit={onEditBirthday} />}
-            <MyWishlist boot={boot} onEditGift={onEditGift} onInvite={onInvite} />
+            <MyWishlist boot={boot} onEditGift={onEditGift} onInvite={onInvite} onThanks={onThanks} />
           </>
         ) : (
           <>
+            {todos.length > 0 && <TodoCard todos={todos} onOpen={onOpenFriend} />}
             {!birthdays && (
               <SantaCard
                 room={room}
@@ -197,6 +214,104 @@ function GiftRows({ gifts, onEditGift, dimmed = false }: { gifts: Gift[]; onEdit
   );
 }
 
+interface Todo {
+  key: string;
+  member: Member;
+  icon: string;
+  title: string;
+  subtitle: string;
+}
+
+/**
+ * Что от меня нужно по сборам: перевести, отметить «Куплено», проголосовать,
+ * решить, кто покупает. Важное — сверху.
+ */
+function buildTodos(members: Member[], birthdays: boolean): Todo[] {
+  const today = todayIso();
+  const items: (Todo & { rank: number })[] = [];
+  for (const m of members) {
+    const p = m.pool;
+    if (m.transfer_due) {
+      items.push({
+        key: `t${m.id}`, rank: 0, member: m, icon: '💸',
+        title: `Перевести ${formatMoney(m.transfer_due.amount)}`,
+        subtitle: `${m.first_name} · покупает ${m.transfer_due.buyer}`,
+      });
+    }
+    if (!p || !p.i_support) {
+      // скоро день рождения, а я ещё не в сборе
+      const b = birthdays ? parseBirthday(m.birthday) : null;
+      if (b && p && p.stage !== 'gifted' && daysUntilBirthday(b) <= 14) {
+        items.push({
+          key: `b${m.id}`, rank: 5, member: m, icon: '🎂',
+          title: 'Скоро день рождения — скиньтесь',
+          subtitle: `${m.first_name} · ${inDaysText(daysUntilBirthday(b))}`,
+        });
+      }
+      continue;
+    }
+    if (p.buyer_is_me && m.purchase_status === 'buying') {
+      items.push({
+        key: `p${m.id}`, rank: 1, member: m, icon: '🛍',
+        title: 'Отметьте «Куплено», когда купите',
+        subtitle: `${m.first_name}${p.buy_until ? ` · до ${formatDate(p.buy_until)}` : ''}`,
+      });
+    } else if (p.stage === 'buying' && !m.purchase_status) {
+      items.push(
+        p.organizer_is_me
+          ? { key: `o${m.id}`, rank: 2, member: m, icon: '⭐', title: 'Решите, кто покупает', subtitle: `${m.first_name} · вы отвечаете за сбор` }
+          : { key: `o${m.id}`, rank: 3, member: m, icon: '🛍', title: 'Никто не покупает — возьмёте?', subtitle: m.first_name },
+      );
+    } else if (p.stage === 'choosing' && !p.i_voted && p.votes_open) {
+      items.push({
+        key: `v${m.id}`, rank: 3, member: m, icon: '🗳',
+        title: 'Проголосуйте за подарки',
+        subtitle: `${m.first_name}${p.vote_until ? ` · до ${formatDate(p.vote_until)}` : ''}`,
+      });
+    } else if (p.stage === 'collecting' && p.collect_until && today > p.collect_until) {
+      items.push({
+        key: `c${m.id}`, rank: 4, member: m, icon: '⚠️',
+        title: 'Сбор не набирается — есть варианты',
+        subtitle: m.first_name,
+      });
+    }
+  }
+  return items.sort((a, b) => a.rank - b.rank);
+}
+
+/** «Что от вас нужно»: дела по всем сборам — нажал и сразу на нужном экране */
+function TodoCard({ todos, onOpen }: { todos: Todo[]; onOpen: (m: Member) => void }) {
+  return (
+    <div data-tour="todo">
+      <SectionTitle>Что от вас нужно</SectionTitle>
+      <div className="overflow-hidden rounded-[16px] bg-card">
+        {todos.map((t, i) => (
+          <button
+            key={t.key}
+            onClick={() => onOpen(t.member)}
+            data-todo={t.key}
+            className="flex w-full items-center gap-3 pl-4 text-left active:bg-fill"
+          >
+            <span className="relative my-2.5">
+              <Avatar user={t.member} size={40} />
+              <span className="absolute -right-1.5 -bottom-1 text-[17px] leading-none">{t.icon}</span>
+            </span>
+            <span
+              className={`flex min-w-0 flex-1 items-center gap-2 self-stretch py-2.5 pr-3 ${i ? 'border-t border-separator' : ''}`}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="line-clamp-2 block text-[15px] leading-snug font-semibold">{t.title}</span>
+                <span className="block truncate text-[13px] text-hint">{t.subtitle}</span>
+              </span>
+              <ChevronRight size={18} className="shrink-0 text-hint/70" />
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** Своя дата рождения в компании дней рождения: напомнить указать или показать, сколько осталось */
 function MyBirthdayCard({ birthday, onEdit }: { birthday: string | null; onEdit: () => void }) {
   const b = parseBirthday(birthday);
@@ -235,7 +350,17 @@ function MyBirthdayCard({ birthday, onEdit }: { birthday: string | null; onEdit:
   );
 }
 
-function MyWishlist({ boot, onEditGift, onInvite }: { boot: RoomBootstrap; onEditGift: (g: Gift) => void; onInvite: () => void }) {
+function MyWishlist({
+  boot,
+  onEditGift,
+  onInvite,
+  onThanks,
+}: {
+  boot: RoomBootstrap;
+  onEditGift: (g: Gift) => void;
+  onInvite: () => void;
+  onThanks: () => void;
+}) {
   const active = boot.gifts.filter((g) => !g.received);
   const received = boot.gifts.filter((g) => g.received);
   if (boot.gifts.length === 0) {
@@ -273,10 +398,27 @@ function MyWishlist({ boot, onEditGift, onInvite }: { boot: RoomBootstrap; onEdi
         </div>
       )}
 
+      {active.length > 0 && active.length < 3 && (
+        <div className="flex items-start gap-3 rounded-[16px] bg-gold/12 px-4 py-3" data-wishlist-tip>
+          <span className="text-[20px] leading-none">💡</span>
+          <p className="text-[14px] leading-snug">
+            <b>Добавьте 3–5 подарков разной цены</b> — от недорогих до мечты. Так друзьям будет проще скинуться и
+            выбрать
+          </p>
+        </div>
+      )}
+
       {received.length > 0 && (
         <div>
           <SectionTitle>🎉 Мне это подарили</SectionTitle>
           <GiftRows gifts={received} onEditGift={onEditGift} dimmed />
+          <button
+            onClick={onThanks}
+            data-thanks
+            className="mt-2 flex w-full items-center justify-center gap-2 rounded-[14px] bg-card py-3 text-[16px] font-semibold text-link"
+          >
+            💌 Сказать спасибо дарителям
+          </button>
         </div>
       )}
 

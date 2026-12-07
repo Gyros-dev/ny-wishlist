@@ -81,6 +81,23 @@ export function parseAmount(input: string): number {
   return digits ? Number(digits) : 0;
 }
 
+const MONTHS_GENITIVE = [
+  'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+  'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
+];
+
+/** '2026-12-23' → «23 декабря» */
+export function formatDate(iso: string): string {
+  const [, month, day] = iso.split('-').map(Number);
+  return `${day} ${MONTHS_GENITIVE[month - 1]}`;
+}
+
+/** Сегодня в формате 'ГГГГ-ММ-ДД' — по часам телефона */
+export function todayIso(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
 export function newYearCountdown(now = new Date()): { year: number; days: number; celebrating: boolean } {
   // Первая неделя января — ещё праздник, дальше считаем до следующего года
   if (now.getMonth() === 0 && now.getDate() <= 7) {

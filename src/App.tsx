@@ -3,6 +3,9 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, api, errorMessage, isBackendConfigured } from './api/client';
 import type { Bootstrap, Gift, Member, Occasion, Room, RoomPreview } from './api/types';
 import { BirthdaySheet } from './components/BirthdaySheet';
+import { Coachmarks, type TourStep } from './components/Coachmarks';
+import { ThanksSheet } from './components/ThanksSheet';
+import { WhatsNew } from './components/WhatsNew';
 import { Toaster, toast } from './components/Toast';
 import { usePolling } from './hooks/usePolling';
 import { FriendScreen } from './screens/FriendScreen';
@@ -12,7 +15,8 @@ import { CreateRoomSheet, JoinScreen, Onboarding, RoomsSheet } from './screens/R
 import { Layer, useBackButton } from './telegram/buttons';
 import { askBotMessagesOnce, closeApp, confirmAction, isTelegram, startParam } from './telegram/webapp';
 import { setCurrency } from './utils/format';
-import { appLink, inviteCodeFromStartParam, inviteLink, shareToTelegram } from './utils/share';
+import { markReleaseSeen, releaseSeen } from './utils/release';
+import { appLink, inviteCodeFromStartParam, inviteLink, parseDeepLink, shareToTelegram } from './utils/share';
 
 export default function App() {
   if (!isBackendConfigured) {
@@ -54,6 +58,9 @@ function WishlistApp() {
   const [roomsOpen, setRoomsOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [birthdayOpen, setBirthdayOpen] = useState(false);
+  const [thanksOpen, setThanksOpen] = useState(false);
+  const [whatsNew, setWhatsNew] = useState(false);
+  const [tour, setTour] = useState<TourStep[] | null>(null);
   const bootRef = useRef<Bootstrap | null>(null);
 
   /** roomId — какую компанию открыть; null — последнюю открытую. */
@@ -82,7 +89,9 @@ function WishlistApp() {
   useEffect(() => {
     void (async () => {
       const code = inviteCodeFromStartParam(startParam);
-      let roomId: string | null = null;
+      // кнопка «Открыть» в сообщении бота ведёт в компанию или сразу к другу
+      const link = parseDeepLink(startParam);
+      let roomId: string | null = link?.roomId ?? null;
       if (code) {
         try {
           const preview = await api.roomPreview(code);
@@ -92,7 +101,15 @@ function WishlistApp() {
           toast(errorMessage(err), 'error');
         }
       }
-      await load(roomId);
+      const loaded = await load(roomId);
+      if (link?.friendId && loaded?.room?.id === link.roomId) {
+        const member = loaded.members.find((m) => m.id === link.friendId);
+        if (member) setFriend({ id: member.id, preview: member });
+      } else if (loaded && !releaseSeen()) {
+        // «Что нового» — тем, кто уже пользовался приложением; новичкам — онбординг
+        if (loaded.rooms.length > 0 && !code) setWhatsNew(true);
+        else markReleaseSeen();
+      }
     })();
   }, [load]);
 
@@ -102,13 +119,57 @@ function WishlistApp() {
   usePolling(
     refresh,
     boot?.santa?.status === 'open' ? 5000 : 15000,
-    !!boot?.room && !friend && !editor.open && !roomsOpen && !createOpen && !birthdayOpen && !invite,
+    !!boot?.room && !friend && !editor.open && !roomsOpen && !createOpen && !birthdayOpen && !thanksOpen && !whatsNew && !tour && !invite,
   );
 
-  const closeEditor = useCallback(() => setEditor((e) => ({ ...e, open: false })), []);
+  const closeEditor = useCallback(() => {
+    // сначала прячем клавиатуру: на Android, пока она открыта, Telegram
+    // прячет нижнюю кнопку и может не вернуть её
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    setEditor((e) => ({ ...e, open: false }));
+  }, []);
   const closeRooms = useCallback(() => setRoomsOpen(false), []);
   const closeCreate = useCallback(() => setCreateOpen(false), []);
   const closeBirthday = useCallback(() => setBirthdayOpen(false), []);
+  const closeThanks = useCallback(() => setThanksOpen(false), []);
+  const closeWhatsNew = useCallback(() => {
+    markReleaseSeen();
+    setWhatsNew(false);
+  }, []);
+  // экскурсия по главному экрану: настоящие элементы, подсвеченные со стрелками
+  const startTour = useCallback(() => {
+    markReleaseSeen();
+    setWhatsNew(false);
+    setFriend(null);
+    setTab('friends');
+    window.setTimeout(
+      () =>
+        setTour([
+          {
+            selector: '[data-tour="todo"]',
+            title: 'Ваши дела',
+            text: 'Всё, что нужно сделать по сборам. Нажмите на строку — откроется нужный сбор',
+          },
+          {
+            selector: '[data-friend]',
+            title: 'Сбор на друга',
+            text: 'Откройте друга: наверху — этап сбора и сроки, внизу — главная кнопка следующего шага',
+          },
+          {
+            selector: '[data-bot-messages]',
+            title: 'Напоминания',
+            text: 'Разрешите боту писать — он подскажет, когда пора, и пришлёт кнопку «Открыть» прямо к сбору',
+          },
+          {
+            selector: '[data-room-switch-pill]',
+            title: 'Всё повторить',
+            text: '«Что нового» всегда можно открыть снова в списке компаний',
+          },
+        ]),
+      450,
+    );
+  }, []);
+  const endTour = useCallback(() => setTour(null), []);
   useBackButton(
     Layer.sheet,
     editor.open
@@ -119,7 +180,9 @@ function WishlistApp() {
           ? closeRooms
           : birthdayOpen
             ? closeBirthday
-            : null,
+            : thanksOpen
+              ? closeThanks
+              : null,
   );
 
   const room = boot?.room ?? null;
@@ -217,6 +280,20 @@ function WishlistApp() {
     }
   };
 
+  const sendThanks = async (text: string) => {
+    if (!room) return;
+    try {
+      const sent = await api.sayThanks(room.id, text);
+      setThanksOpen(false);
+      toast(
+        sent ? 'Спасибо отправлено 💌' : 'Пока некому отправить — похоже, подарки дарили не через приложение',
+        sent ? 'success' : 'info',
+      );
+    } catch (err) {
+      toast(errorMessage(err), 'error');
+    }
+  };
+
   const changeOccasion = async (occasion: Occasion) => {
     if (!room || occasion === room.occasion) return;
     const ok = await confirmAction(
@@ -296,6 +373,7 @@ function WishlistApp() {
               onInvite={shareInvite}
               onSanta={onSanta}
               onEditBirthday={() => setBirthdayOpen(true)}
+              onThanks={() => setThanksOpen(true)}
             />
           </motion.div>
 
@@ -348,7 +426,14 @@ function WishlistApp() {
             }}
             onLeave={() => void leaveRoom()}
             onOccasion={(occasion) => void changeOccasion(occasion)}
+            onWhatsNew={() => {
+              setRoomsOpen(false);
+              setWhatsNew(true);
+            }}
           />
+          <ThanksSheet open={thanksOpen} onClose={closeThanks} onSend={sendThanks} />
+          <WhatsNew open={whatsNew} onClose={closeWhatsNew} onTour={startTour} />
+          <Coachmarks steps={tour} onDone={endTour} />
           <BirthdaySheet
             open={birthdayOpen}
             value={boot.me.birthday ?? null}
