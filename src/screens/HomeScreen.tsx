@@ -12,6 +12,7 @@ import { Layer, useMainButton } from '../telegram/buttons';
 import { dismissBotMessages, enableBotMessages, onBotMessagesChange, shouldOfferBotMessages } from '../telegram/webapp';
 import { daysUntilBirthday, formatBirthday, inDaysText, parseBirthday } from '../utils/birthday';
 import { currencySymbol, formatDate, formatMoney, fullName, linkHost, pluralize, todayIso } from '../utils/format';
+import { teamText } from '../utils/team';
 
 export type HomeTab = 'mine' | 'friends';
 
@@ -573,6 +574,11 @@ function MemberCard({ member: m, birthdays, onClick }: { member: Member; birthda
               Ваш вклад · {formatMoney(m.my_pledge)}
             </span>
           ) : null}
+          {m.pool?.team && m.pool.team.length > 0 && (
+            <span className="max-w-full truncate rounded-full bg-fill px-2.5 py-1 text-[13px] font-medium" data-team-chip>
+              👥 {m.pool.team.some((s) => !s.is_me) ? `Вместе: ${teamText(m.pool.team)}` : 'Пока скидываетесь только вы'}
+            </span>
+          )}
           {m.my_reserved_count > 0 && (
             <span className="rounded-full bg-gold/20 px-2.5 py-1 text-[13px] font-semibold">
               🎁 Вы дарите сами · {m.my_reserved_count}

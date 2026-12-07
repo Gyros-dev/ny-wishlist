@@ -182,7 +182,13 @@ describe('приватность', () => {
     const res = await rpc('wl_friend', { p_init_data: as(1003), p_room_id: friends.id, p_friend_id: 1001 });
     assert.deepEqual(Object.keys(res).sort(), ['decided', 'friend', 'gifts', 'my_pledge', 'pool_chat', 'purchase', 'stage', 'supporters']);
     assert.equal(res.stage.i_support, false);
-    assert.deepEqual([res.stage.final_gifts, res.stage.voted_count, res.stage.supporter_count], [null, null, null], 'подробности сбора — только участникам');
+    assert.deepEqual(
+      [res.stage.team, res.stage.final_gifts, res.stage.voted_count, res.stage.supporter_count],
+      [null, null, null, null],
+      'кто скидывается и подробности сбора — только участникам',
+    );
+    const card = (await rpc('wl_bootstrap', { p_init_data: as(1003), p_room_id: friends.id })).members.find((m) => m.id === 1001);
+    assert.equal(card.pool.team, null, 'и на главном экране тоже');
     assert.equal(res.supporters, null);
     assert.equal(res.purchase, null);
     assert.equal(res.pool_chat, null);
@@ -202,6 +208,9 @@ describe('приватность', () => {
       ['Миша', 'misha_k', false],
       ['Катя', 'katya_iv', true],
     ]);
+    assert.deepEqual(res.stage.team.map((s) => [s.first_name, s.is_me]), [['Миша', false], ['Катя', true]], 'имена — в карточке этапа');
+    const card = (await rpc('wl_bootstrap', { p_init_data: as(1004), p_room_id: friends.id })).members.find((m) => m.id === 1001);
+    assert.deepEqual(card.pool.team.map((s) => s.first_name), ['Миша', 'Катя'], 'и на карточке друга на главном');
     assert.equal(res.pool_chat.link, 'https://t.me/+AliceGift2027demo');
     assert.equal(res.pool_chat.set_by.first_name, 'Миша');
     const json = JSON.stringify(res);

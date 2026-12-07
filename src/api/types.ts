@@ -151,6 +151,8 @@ export interface PoolBrief {
   i_voted: boolean;
   organizer_is_me: boolean;
   buyer_is_me: boolean;
+  /** кто скидывается вместе: имена без сумм — только участникам сбора */
+  team: Supporter[] | null;
   /** только участникам сбора */
   voted_count: number | null;
   supporter_count: number | null;

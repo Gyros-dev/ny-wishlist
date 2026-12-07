@@ -766,6 +766,16 @@ begin
     'supporter_count', case when v_support then (
       select count(*) from app.pledges p where p.room_id = p_room_id and p.recipient_id = p_recipient_id
     ) end,
+    -- кто скидывается вместе (имена, без сумм) — только самим участникам сбора
+    'team', case when v_support then (
+      select jsonb_agg(app.user_json(u) || jsonb_build_object(
+        'is_me', u.id = p_me,
+        'is_organizer', u.id = app.pool_organizer(p_room_id, p_recipient_id)
+      ) order by p.created_at, u.id)
+      from app.pledges p
+      join app.users u on u.id = p.giver_id
+      where p.room_id = p_room_id and p.recipient_id = p_recipient_id
+    ) end,
     'final_gifts', case when v_support then coalesce((
       select jsonb_agg(jsonb_build_object('id', g.id, 'emoji', g.emoji, 'title', g.title) order by g.price)
       from app.gifts g where g.id = any (v_final)

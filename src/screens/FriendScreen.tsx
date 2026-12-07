@@ -4,7 +4,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, errorMessage, prepareChat } from '../api/client';
 import type { FriendGift, FriendPayload, Member, Occasion, PoolBrief, PoolStage, Supporter } from '../api/types';
 import { AmountInput } from '../components/AmountInput';
-import { Avatar } from '../components/Avatar';
+import { Avatar, AvatarStack } from '../components/Avatar';
 import { Confetti } from '../components/Confetti';
 import { GiftThumb } from '../components/GiftThumb';
 import { Lightbox } from '../components/Lightbox';
@@ -27,6 +27,7 @@ import {
 } from '../telegram/webapp';
 import { daysUntilBirthday, formatBirthday, inDaysText, parseBirthday } from '../utils/birthday';
 import { appLink, copyText, poolLinkParam, shareToTelegram, startGroupLink } from '../utils/share';
+import { teamText } from '../utils/team';
 import {
   currencySymbol,
   formatDate,
@@ -483,6 +484,10 @@ export function FriendScreen({ roomId, occasion, friendId, preview, onBack, onCh
                 nextTitle={nextGift?.title ?? null}
                 nextMissing={nextMissing}
                 planB={planB}
+                onTeam={() =>
+                  document.querySelector('[data-pool-team]')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+                onInvite={sharePool}
               />
             )}
 
@@ -1237,6 +1242,8 @@ function StageBar({
   nextTitle,
   nextMissing,
   planB,
+  onTeam,
+  onInvite,
 }: {
   stage: PoolBrief;
   purchase: FriendPayload['purchase'];
@@ -1244,8 +1251,12 @@ function StageBar({
   nextTitle: string | null;
   nextMissing: number;
   planB: boolean;
+  onTeam: () => void;
+  onInvite: () => void;
 }) {
   const index = STAGES.findIndex((s) => s.key === stage.stage);
+  const team = stage.team ?? [];
+  const alone = team.length > 0 && team.every((s) => s.is_me);
   const { status, hint } = stageCopy(stage, purchase, isSupporter, nextTitle, nextMissing, planB);
   return (
     <div className="rounded-[18px] bg-card p-4" data-stage={stage.stage} data-tour="stage">
@@ -1279,6 +1290,28 @@ function StageBar({
         {status}
       </div>
       {hint && <div className="mt-0.5 text-[14px] leading-snug text-hint">{hint}</div>}
+      {/* кто скидывается вместе — видно сразу, без прокрутки к чату */}
+      {isSupporter && team.length > 0 && (
+        <button
+          onClick={alone ? onInvite : onTeam}
+          data-team-row
+          className="mt-3 flex w-full items-center gap-2.5 rounded-[12px] bg-fill px-3 py-2 text-left transition active:scale-[0.99]"
+        >
+          <AvatarStack users={team} size={26} max={4} />
+          <span className="min-w-0 flex-1 text-[14px] leading-snug">
+            {alone ? (
+              <>
+                Пока скидываетесь <b>только вы</b> — позовите остальных
+              </>
+            ) : (
+              <>
+                Скидываетесь вместе: <b>{teamText(team)}</b>
+              </>
+            )}
+          </span>
+          <span className="shrink-0 text-[13px] font-semibold text-link">{alone ? 'Позвать' : 'Чат'}</span>
+        </button>
+      )}
     </div>
   );
 }
